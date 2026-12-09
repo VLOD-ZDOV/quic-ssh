@@ -205,22 +205,25 @@ where
     (cmd_tx, in_rx, alive_rx)
 }
 
-/// Peer key and exporter secret of a completed TLS handshake.
-type TlsInfo = (PublicKey, Option<Vec<u8>>, [u8; 32]);
+/// Peer key, exporter secret, and whether X25519MLKEM768 was negotiated.
+type TlsInfo = (PublicKey, Option<Vec<u8>>, [u8; 32], bool);
 
 fn tls_info<D>(c: &rustls::ConnectionCommon<D>) -> Result<TlsInfo> {
     let (peer_key, host_cert) = super::peer_identity(c.peer_certificates())?;
     let exporter = c
         .export_keying_material([0u8; 32], EXPORTER_LABEL, Some(b""))
         .context("TLS exporter failed")?;
-    Ok((peer_key, host_cert, exporter))
+    let post_quantum = c
+        .negotiated_key_exchange_group()
+        .is_some_and(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+    Ok((peer_key, host_cert, exporter, post_quantum))
 }
 
 fn finish<T>(socket: T, mode: Mode, info: TlsInfo, remote: SocketAddr, local_ip: Option<std::net::IpAddr>) -> Conn
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (peer_key, host_cert, exporter) = info;
+    let (peer_key, host_cert, exporter, post_quantum) = info;
     let limit = if matches!(mode, Mode::Server) { super::PREAUTH_STREAMS } else { super::MAX_STREAMS };
     let queue = Arc::new(AtomicUsize::new(limit as usize));
     let (cmds, incoming, alive) = start(socket, mode, queue.clone());
@@ -240,6 +243,7 @@ where
         hops: Vec::new(),
         server_version: 3,
         host_cert,
+        post_quantum,
     }
 }
 

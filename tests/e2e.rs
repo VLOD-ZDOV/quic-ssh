@@ -538,6 +538,78 @@ fn local_port_forwarding_with(s: Server) {
     }
 }
 
+fn udp_echo_server() -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            let mut reply = b"udp:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = sock.send_to(&reply, peer);
+        }
+    });
+    port
+}
+
+#[test]
+fn local_udp_forwarding_over_quic() {
+    let s = Server::start();
+    let c = Client::paired(&s);
+    let target = udp_echo_server();
+    let local = free_port();
+    let spec = format!("udp://127.0.0.1:{local}:127.0.0.1:{target}");
+    let mut child = c
+        .cmd(&["--transport", "quic", "-p", &s.port.to_string(), "-N", "-L", &spec, &dest()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut buf = [0u8; 256];
+    let n = loop {
+        let _ = sock.send_to(b"ping-local-udp", ("127.0.0.1", local));
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "UDP local forward did not answer\nqshd:\n{}", s.log());
+    };
+    assert_eq!(&buf[..n], b"udp:ping-local-udp");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn remote_udp_forwarding_over_quic() {
+    let s = Server::start();
+    let c = Client::paired(&s);
+    let target = udp_echo_server();
+    let remote = free_port();
+    let spec = format!("udp://127.0.0.1:{remote}:127.0.0.1:{target}");
+    let mut child = c
+        .cmd(&["--transport", "quic", "-p", &s.port.to_string(), "-N", "-R", &spec, &dest()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut buf = [0u8; 256];
+    let n = loop {
+        let _ = sock.send_to(b"ping-remote-udp", ("127.0.0.1", remote));
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "UDP remote forward did not answer\nqshd:\n{}", s.log());
+    };
+    assert_eq!(&buf[..n], b"udp:ping-remote-udp");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 /// `--save NAME` at the end of a long command keeps it for `qsh NAME` and
 /// `qsh ui`, and still connects.
 #[test]

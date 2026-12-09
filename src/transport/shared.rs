@@ -25,7 +25,7 @@ use crate::proto::{read_msg, write_msg};
 
 /// Changes whenever the messages below change; a master and a client of
 /// different versions do not share (the client connects on its own).
-const MUX_VERSION: u32 = 1;
+const MUX_VERSION: u32 = 2;
 /// How long a client waits for a master's answer before connecting on its own.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long opening a stream through a master may take.
@@ -56,7 +56,7 @@ pub enum MuxRequest {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum MuxReply {
-    Info { version: u32, server_version: u32, remote: SocketAddr, transport: String, peer_key: [u8; 32], pid: u32 },
+    Info { version: u32, server_version: u32, remote: SocketAddr, transport: String, peer_key: [u8; 32], pid: u32, post_quantum: bool },
     Opened,
     Ok,
     Err(String),
@@ -139,7 +139,7 @@ pub async fn attach(path: &Path) -> Option<Conn> {
 async fn try_attach(path: &Path) -> Result<Conn> {
     let mut control = connect(path).await?;
     write_msg(&mut control, &MuxRequest::Info { version: MUX_VERSION }).await?;
-    let MuxReply::Info { version, server_version, remote, transport, peer_key, pid } = read_msg(&mut control).await? else {
+    let MuxReply::Info { version, server_version, remote, transport, peer_key, pid, post_quantum } = read_msg(&mut control).await? else {
         bail!("unexpected answer");
     };
     if version != MUX_VERSION {
@@ -168,6 +168,7 @@ async fn try_attach(path: &Path) -> Result<Conn> {
         hops: Vec::new(),
         server_version,
         host_cert: None,
+        post_quantum,
     })
 }
 
@@ -571,6 +572,7 @@ async fn serve_client(mut sock: UnixStream, conn: &Arc<Conn>, shared: Shared<'_>
                 transport: transport.into(),
                 peer_key: conn.peer_key().0,
                 pid: std::process::id(),
+                post_quantum: conn.post_quantum(),
             };
             write_msg(&mut sock, &info).await?;
             if matches!(request, MuxRequest::Check { .. }) {

@@ -776,11 +776,14 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
     let code_expires = (code_given && cfg.totp_valid_for > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.totp_valid_for));
     let agent = Arc::new(agent::AgentSocket::default());
     let x11 = Arc::new(x11::X11::default());
+    let udp_flows: crate::transport::UdpFlows = Arc::default();
+    let udp_demux = crate::transport::spawn_udp_demux(conn, &udp_flows);
+    let next_udp_flow = Arc::new(std::sync::atomic::AtomicU32::new(0x8000_0001));
     // Lets running sessions notice a dead connection even after the client
     // finished sending on their stream.
     let (closed_tx, closed_rx) = watch::channel(false);
     while let Some((send, recv)) = conn.accept_bi().await {
-        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit) = (
+        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit, udp_flows, next_udp_flow) = (
             user.clone(),
             state.clone(),
             closed_rx.clone(),
@@ -791,6 +794,8 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             resume.clone(),
             cfg.clone(),
             sessions_limit.clone(),
+            udp_flows.clone(),
+            next_udp_flow.clone(),
         );
         tokio::spawn(async move {
             let ctx = StreamCtx {
@@ -804,11 +809,16 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
                 x11: &x11,
                 resume_only: resume.as_deref(),
                 code_expires,
+                udp_flows: &udp_flows,
+                next_udp_flow: &next_udp_flow,
             };
             if let Err(e) = handle_stream(send, recv, ctx, closed).await {
                 debug!("{addr}: stream error: {e:#}");
             }
         });
+    }
+    if let Some(d) = udp_demux {
+        d.abort();
     }
     let _ = closed_tx.send(true);
     info!("{addr}: {name} disconnected");
@@ -852,10 +862,12 @@ struct StreamCtx<'a> {
     resume_only: Option<&'a [u8]>,
     /// `totp_valid_for`: when the one-time code of this connection runs out.
     code_expires: Option<tokio::time::Instant>,
+    udp_flows: &'a crate::transport::UdpFlows,
+    next_udp_flow: &'a Arc<std::sync::atomic::AtomicU32>,
 }
 
 async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_>, closed: watch::Receiver<bool>) -> Result<()> {
-    let StreamCtx { conn, user, grant, state, cfg, sessions, agent, x11, resume_only, code_expires } = ctx;
+    let StreamCtx { conn, user, grant, state, cfg, sessions, agent, x11, resume_only, code_expires, udp_flows, next_udp_flow } = ctx;
     let request = match read_msg(&mut recv).await {
         Ok(r) => r,
         // A request type from a newer client: say so instead of dropping the stream.
@@ -877,8 +889,10 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
         request,
         Request::Ping
             | Request::DirectTcp { .. }
+            | Request::DirectUdp { .. }
             | Request::DirectStreamLocal { .. }
             | Request::RemoteForward { .. }
+            | Request::RemoteUdpForward { .. }
             | Request::RemoteForwardStreamLocal { .. }
             | Request::AgentForward
     );
@@ -1103,6 +1117,51 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
                 Err(e) => write_msg(&mut send, &Reply::Err(format!("connect {host}:{port}: {e}"))).await,
             }
         }
+        Request::DirectUdp { flow_id, host, port } => {
+            if conn.max_datagram_size().is_none() {
+                return write_msg(&mut send, &Reply::Err("unreliable UDP forwarding requires a QUIC connection".into())).await;
+            }
+            if !cfg.local_forwarding() {
+                return write_msg(&mut send, &Reply::Err("port forwarding is disabled".into())).await;
+            }
+            if !limits.may_open(&host, port) {
+                return write_msg(&mut send, &Reply::Err(format!("forwarding to {host}:{port} is not permitted for this key"))).await;
+            }
+            if !cfg.may_open(&host, port) {
+                return write_msg(&mut send, &Reply::Err(format!("forwarding to {host}:{port} is not permitted (permit_open)"))).await;
+            }
+            let fallback = cfg
+                .loopback_fallback
+                .then(|| crate::platform::other_loopback(&host))
+                .flatten()
+                .filter(|other| limits.may_open(other, port) && cfg.may_open(other, port));
+            direct_udp(send, recv, conn.clone(), udp_flows.clone(), flow_id, &host, port, fallback, closed).await
+        }
+        Request::RemoteUdpForward { bind, port } => {
+            if conn.max_datagram_size().is_none() {
+                return write_msg(&mut send, &Reply::Err("unreliable UDP forwarding requires a QUIC connection".into())).await;
+            }
+            let bind = match (bind.as_str(), cfg.gateway_ports) {
+                ("", GatewayPorts::ClientSpecified) => "*".to_string(),
+                ("", _) => "localhost".to_string(),
+                _ => bind,
+            };
+            if !cfg.remote_forwarding() {
+                return write_msg(&mut send, &Reply::Err("remote port forwarding is disabled".into())).await;
+            }
+            let listening = match cfg.gateway_ports {
+                GatewayPorts::No => "localhost",
+                GatewayPorts::Yes => "*",
+                GatewayPorts::ClientSpecified => bind.as_str(),
+            };
+            if !limits.may_listen(listening, port) {
+                return write_msg(&mut send, &Reply::Err(format!("listening on port {port} is not permitted for this key"))).await;
+            }
+            if !cfg.may_listen(listening, port) {
+                return write_msg(&mut send, &Reply::Err(format!("listening on port {port} is not permitted (permit_listen)"))).await;
+            }
+            remote_udp_forward(send, recv, conn.clone(), user, cfg.gateway_ports, &bind, port, udp_flows.clone(), next_udp_flow.clone(), closed).await
+        }
         Request::Upload { path, name, size, mode } => {
             until_closed(closed, files::upload(send, recv, user, &path, &name, (size, mode), compressed)).await
         }
@@ -1270,7 +1329,12 @@ fn left_out(request: &Request) -> Option<&'static str> {
         | Request::DownloadFrom { .. }
         | Request::Glob { .. }
         | Request::Subsystem { .. } => "files",
-        Request::DirectTcp { .. } | Request::DirectStreamLocal { .. } | Request::RemoteForward { .. } | Request::RemoteForwardStreamLocal { .. } => "forwarding",
+        Request::DirectTcp { .. }
+        | Request::DirectUdp { .. }
+        | Request::DirectStreamLocal { .. }
+        | Request::RemoteForward { .. }
+        | Request::RemoteUdpForward { .. }
+        | Request::RemoteForwardStreamLocal { .. } => "forwarding",
         Request::AgentForward => "agent",
         Request::X11Forward { .. } => "x11",
         Request::Tunnel { .. } => "tunnel",
@@ -1414,6 +1478,219 @@ async fn remote_forward(
     }
     for a in acceptors {
         a.abort();
+    }
+    Ok(())
+}
+
+const MAX_UDP_FLOWS: usize = 256;
+const UDP_BUF_SIZE: usize = 65536;
+const UDP_FLOW_IDLE: Duration = Duration::from_secs(120);
+
+/// Connects an ephemeral UDP socket to `host:port` (with optional loopback fallback).
+async fn connect_udp_target(host: &str, port: u16, fallback: Option<&str>) -> Result<tokio::net::UdpSocket> {
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .collect();
+    if let Some(other) = fallback {
+        if let Ok(more) = tokio::net::lookup_host((other, port)).await {
+            addrs.extend(more);
+        }
+    }
+    let addr = addrs.into_iter().next().with_context(|| format!("no address for {host}:{port}"))?;
+    let bind: SocketAddr = if addr.is_ipv4() { ([0u8; 4], 0).into() } else { ([0u16; 8], 0).into() };
+    let sock = tokio::net::UdpSocket::bind(bind).await?;
+    sock.connect(addr).await?;
+    Ok(sock)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn direct_udp(
+    mut send: SendHalf,
+    mut recv: RecvHalf,
+    conn: Arc<Conn>,
+    udp_flows: crate::transport::UdpFlows,
+    flow_id: u32,
+    host: &str,
+    port: u16,
+    fallback: Option<&str>,
+    mut closed: watch::Receiver<bool>,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let err = {
+        let flows = udp_flows.lock().unwrap();
+        if flows.len() >= MAX_UDP_FLOWS {
+            Some("too many active UDP flows")
+        } else if flows.contains_key(&flow_id) {
+            Some("duplicate UDP flow id")
+        } else {
+            None
+        }
+    };
+    if let Some(msg) = err {
+        return write_msg(&mut send, &Reply::Err(msg.into())).await;
+    }
+    let sock = match connect_udp_target(host, port, fallback).await {
+        Ok(s) => Arc::new(s),
+        Err(e) => return write_msg(&mut send, &Reply::Err(format!("udp connect {host}:{port}: {e:#}"))).await,
+    };
+    udp_flows.lock().unwrap().insert(flow_id, crate::transport::UdpSink::Connected(sock.clone()));
+    write_msg(&mut send, &Reply::Ok).await?;
+
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; UDP_BUF_SIZE];
+        while let Ok(n) = sock.recv(&mut buf).await {
+            crate::transport::send_udp_datagram(&conn, flow_id, &buf[..n]);
+        }
+    });
+    let mut probe = [0u8; 1];
+    tokio::select! {
+        _ = recv.read(&mut probe) => {}
+        _ = closed.wait_for(|c| *c) => {}
+    }
+    reader.abort();
+    udp_flows.lock().unwrap().remove(&flow_id);
+    Ok(())
+}
+
+fn alloc_server_udp_flow(next: &std::sync::atomic::AtomicU32) -> u32 {
+    loop {
+        let cur = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = cur | 0x8000_0000;
+        if id != 0x8000_0000 {
+            return id;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_udp_forward(
+    mut send: SendHalf,
+    mut recv: RecvHalf,
+    conn: Arc<Conn>,
+    user: &User,
+    gateway: GatewayPorts,
+    bind: &str,
+    port: u16,
+    udp_flows: crate::transport::UdpFlows,
+    next_udp_flow: Arc<std::sync::atomic::AtomicU32>,
+    mut closed: watch::Receiver<bool>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncReadExt;
+    if cfg!(unix) && port != 0 && port < 1024 && user.uid != 0 {
+        return write_msg(&mut send, &Reply::Err(format!("only root may listen on port {port}"))).await;
+    }
+    let Some(addrs) = remote_listen_addrs(gateway, bind, port) else {
+        return write_msg(&mut send, &Reply::Err(format!("cannot listen on {bind:?}: give an address, not a host name"))).await;
+    };
+    let mut listeners = Vec::new();
+    let mut bound_port = port;
+    let mut last_err = None;
+    for mut addr in addrs {
+        addr.set_port(bound_port);
+        match tokio::net::UdpSocket::bind(addr).await {
+            Ok(s) => {
+                bound_port = s.local_addr()?.port();
+                listeners.push(Arc::new(s));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if listeners.is_empty() {
+        let e = last_err.map(|e| e.to_string()).unwrap_or_default();
+        return write_msg(&mut send, &Reply::Err(format!("cannot listen on udp port {port}: {e}"))).await;
+    }
+    write_msg(&mut send, &Reply::Bound { port: bound_port }).await?;
+    info!("{}: {} listens on udp port {bound_port} (-R)", conn.remote_addr(), user.name);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, SocketAddr, Vec<u8>)>(64);
+    let tasks: Vec<_> = listeners
+        .iter()
+        .enumerate()
+        .map(|(idx, sock)| {
+            let sock = sock.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; UDP_BUF_SIZE];
+                loop {
+                    match sock.recv_from(&mut buf).await {
+                        Ok((n, origin)) => {
+                            let _ = tx.try_send((idx, origin, buf[..n].to_vec()));
+                        }
+                        Err(e) => {
+                            debug!("udp -R recv error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    type Peers = Arc<std::sync::Mutex<HashMap<(usize, SocketAddr), (u32, Arc<AtomicU64>)>>>;
+    let peers: Peers = Arc::default();
+    let epoch = tokio::time::Instant::now();
+    let mut probe = [0u8; 1];
+    loop {
+        tokio::select! {
+            Some((idx, origin, payload)) = rx.recv() => {
+                let now = epoch.elapsed().as_secs();
+                let existing = peers.lock().unwrap().get(&(idx, origin)).cloned();
+                if let Some((flow_id, last)) = existing {
+                    last.store(now, Ordering::Relaxed);
+                    crate::transport::send_udp_datagram(&conn, flow_id, &payload);
+                    continue;
+                }
+                if udp_flows.lock().unwrap().len() >= MAX_UDP_FLOWS {
+                    continue;
+                }
+                let flow_id = alloc_server_udp_flow(&next_udp_flow);
+                let last = Arc::new(AtomicU64::new(now));
+                let sock = listeners[idx].clone();
+                udp_flows.lock().unwrap().insert(flow_id, crate::transport::UdpSink::ToPeer { sock, peer: origin });
+                peers.lock().unwrap().insert((idx, origin), (flow_id, last.clone()));
+
+                let (conn, udp_flows, peers) = (conn.clone(), udp_flows.clone(), peers.clone());
+                tokio::spawn(async move {
+                    let opened = async {
+                        let (mut s, mut r) = conn.open_bi().await?;
+                        write_msg(&mut s, &crate::proto::Opened::ForwardedUdp { flow_id, port: bound_port, origin: origin.to_string() }).await?;
+                        crate::proto::expect_ok(&mut r).await?;
+                        Ok::<_, anyhow::Error>((s, r))
+                    }
+                    .await;
+                    if let Ok((_s, mut r)) = opened {
+                        crate::transport::send_udp_datagram(&conn, flow_id, &payload);
+                        let mut p = [0u8; 1];
+                        let idle = async {
+                            loop {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                if epoch.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed)) >= UDP_FLOW_IDLE.as_secs() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = r.read(&mut p) => {}
+                            _ = idle => {}
+                        }
+                    }
+                    udp_flows.lock().unwrap().remove(&flow_id);
+                    peers.lock().unwrap().remove(&(idx, origin));
+                });
+            }
+            _ = recv.read(&mut probe) => break,
+            _ = closed.wait_for(|c| *c) => break,
+        }
+    }
+    for t in tasks {
+        t.abort();
+    }
+    let drained: Vec<_> = peers.lock().unwrap().drain().map(|(_, (id, _))| id).collect();
+    let mut flows = udp_flows.lock().unwrap();
+    for id in drained {
+        flows.remove(&id);
     }
     Ok(())
 }

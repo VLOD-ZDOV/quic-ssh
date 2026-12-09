@@ -18,6 +18,59 @@ use crate::keys::PublicKey;
 pub type SendHalf = Box<dyn AsyncWrite + Send + Unpin>;
 pub type RecvHalf = Box<dyn AsyncRead + Send + Unpin>;
 
+/// Destination for incoming unreliable QUIC datagrams belonging to one UDP flow.
+#[derive(Clone)]
+pub enum UdpSink {
+    Connected(Arc<tokio::net::UdpSocket>),
+    ToPeer { sock: Arc<tokio::net::UdpSocket>, peer: SocketAddr },
+}
+
+impl UdpSink {
+    pub fn try_send(&self, payload: &[u8]) {
+        match self {
+            UdpSink::Connected(s) => {
+                let _ = s.try_send(payload);
+            }
+            UdpSink::ToPeer { sock, peer } => {
+                let _ = sock.try_send_to(payload, *peer);
+            }
+        }
+    }
+}
+
+pub type UdpFlows = Arc<std::sync::Mutex<std::collections::HashMap<u32, UdpSink>>>;
+
+/// Spawns a task that reads QUIC datagrams from `conn` and routes each
+/// `[flow_id: 4B BE][payload]` to its registered UDP socket without blocking.
+pub fn spawn_udp_demux(conn: &Arc<Conn>, flows: &UdpFlows) -> Option<tokio::task::AbortHandle> {
+    conn.max_datagram_size()?;
+    let (conn, flows) = (conn.clone(), flows.clone());
+    Some(
+        tokio::spawn(async move {
+            while let Some(pkt) = conn.recv_datagram().await {
+                if let Some((flow_id, payload)) = crate::proto::unpack_udp_datagram(&pkt) {
+                    let sink = flows.lock().unwrap().get(&flow_id).cloned();
+                    if let Some(sink) = sink {
+                        sink.try_send(payload);
+                    }
+                }
+            }
+        })
+        .abort_handle(),
+    )
+}
+
+/// Sends one UDP payload as an unreliable QUIC datagram for `flow_id`.
+/// Packets larger than the connection's datagram MTU are dropped.
+pub fn send_udp_datagram(conn: &Conn, flow_id: u32, payload: &[u8]) {
+    let Some(max) = conn.max_datagram_size() else { return };
+    if 4 + payload.len() > max {
+        tracing::debug!("dropping oversized UDP datagram ({} > {} bytes)", 4 + payload.len(), max);
+        return;
+    }
+    let _ = conn.send_datagram(crate::proto::pack_udp_datagram(flow_id, payload));
+}
+
 /// TLS exporter label used to bind pairing to this exact connection.
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-qsh-pair-v1";
 
@@ -78,6 +131,8 @@ pub struct Conn {
     server_version: u32,
     /// The server's OpenSSH host certificate (client side), if it sent one.
     host_cert: Option<Vec<u8>>,
+    /// Whether the TLS handshake negotiated the hybrid post-quantum group.
+    post_quantum: bool,
 }
 
 impl Conn {
@@ -98,6 +153,32 @@ impl Conn {
             // The server's streams go to the master.
             #[cfg(unix)]
             Inner::Shared(_) => None,
+        }
+    }
+
+    /// Maximum payload size for a single unreliable QUIC datagram, or `None`
+    /// if this transport does not support datagrams (TCP fallback or shared).
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        match &self.inner {
+            Inner::Quic(c) => c.max_datagram_size(),
+            _ => None,
+        }
+    }
+
+    /// Sends one unreliable datagram (no delivery guarantee, no retransmission).
+    pub fn send_datagram(&self, data: bytes::Bytes) -> Result<()> {
+        match &self.inner {
+            Inner::Quic(c) => c.send_datagram(data),
+            _ => bail!("unreliable UDP forwarding requires a QUIC connection"),
+        }
+    }
+
+    /// Receives the next unreliable datagram, or `None` when the connection
+    /// closes (or on transports without datagrams).
+    pub async fn recv_datagram(&self) -> Option<bytes::Bytes> {
+        match &self.inner {
+            Inner::Quic(c) => c.recv_datagram().await,
+            _ => None,
         }
     }
 
@@ -142,11 +223,9 @@ impl Conn {
         self.server_version
     }
 
-    /// Whether the session keys came from the post-quantum key exchange. A
-    /// server of protocol version 12 or newer has it and prefers it, as this
-    /// client does, and TLS 1.3 does not let anyone in between take it out.
+    /// Whether the session keys came from the post-quantum key exchange.
     pub fn post_quantum(&self) -> bool {
-        self.server_version >= crate::proto::POST_QUANTUM
+        self.post_quantum
     }
 
     /// Keeps the jump-host connections alive as long as this one.

@@ -290,19 +290,60 @@ impl Cert {
 
     /// Like [`ssh_key::Certificate::validate_at`].
     pub fn validate_at<'a>(&self, now: u64, ca_fingerprints: impl IntoIterator<Item = &'a ssh_key::Fingerprint>) -> Result<()> {
-        let Some(signed) = &self.forever_signed else {
-            return Ok(self.cert.validate_at(now, ca_fingerprints)?);
-        };
-        signature::Verifier::verify(self.cert.signature_key(), signed, self.cert.signature()).context("certificate signature")?;
-        let ca = self.cert.signature_key().fingerprint(HashAlg::Sha256);
-        if !ca_fingerprints.into_iter().any(|f| f == &ca) {
-            bail!("certificate authority is not trusted");
+        if let Some(signed) = &self.forever_signed {
+            verify_ssh_signature(self.cert.signature_key(), signed, self.cert.signature()).context("certificate signature")?;
+            let ca = self.cert.signature_key().fingerprint(HashAlg::Sha256);
+            if !ca_fingerprints.into_iter().any(|f| f == &ca) {
+                bail!("certificate authority is not trusted");
+            }
+            if now < self.cert.valid_after() {
+                bail!("certificate is not valid yet");
+            }
+            return Ok(());
         }
-        if now < self.cert.valid_after() {
-            bail!("certificate is not valid yet");
+        if matches!(self.cert.signature_key(), KeyData::Rsa(_)) {
+            let sig_len = 4 + ssh_encoding::Encode::encoded_len(self.cert.signature())?;
+            let signed = self.raw.get(..self.raw.len().saturating_sub(sig_len)).context("certificate too short")?;
+            verify_ssh_signature(self.cert.signature_key(), signed, self.cert.signature()).context("certificate signature")?;
+            let ca = self.cert.signature_key().fingerprint(HashAlg::Sha256);
+            if !ca_fingerprints.into_iter().any(|f| f == &ca) {
+                bail!("certificate authority is not trusted");
+            }
+            if now < self.cert.valid_after() || now >= self.cert.valid_before() {
+                bail!("certificate is not valid at this time");
+            }
+            if !self.cert.critical_options().is_empty() {
+                bail!("unsupported critical options in certificate");
+            }
+            return Ok(());
         }
-        Ok(())
+        Ok(self.cert.validate_at(now, ca_fingerprints)?)
     }
+}
+
+/// Verifies an SSH signature, handling RSA through `rsa` 0.10 (constant-time)
+/// so `ssh-key` does not pull in `rsa` 0.9.
+pub fn verify_ssh_signature(key: &KeyData, data: &[u8], sig: &ssh_key::Signature) -> Result<()> {
+    if let KeyData::Rsa(rsa_pub) = key {
+        use rsa::signature::Verifier;
+        let to_uint = |m: &ssh_key::Mpint| -> Result<rsa::BoxedUint> {
+            let b = m.as_positive_bytes().context("invalid RSA public key component")?;
+            rsa::BoxedUint::from_be_slice(b, (b.len() as u32).saturating_mul(8))
+                .map_err(|e| anyhow::anyhow!("invalid RSA public key component: {e}"))
+        };
+        let pub_key = rsa::PublicKey::new(to_uint(&rsa_pub.n)?, to_uint(&rsa_pub.e)?)?;
+        let rsa_sig = rsa::pkcs1v15::Signature::try_from(sig.as_bytes())?;
+        return match sig.algorithm() {
+            ssh_key::Algorithm::Rsa { hash: Some(HashAlg::Sha512) } => {
+                rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::new(pub_key).verify(data, &rsa_sig).map_err(Into::into)
+            }
+            ssh_key::Algorithm::Rsa { hash: Some(HashAlg::Sha256) } => {
+                rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(pub_key).verify(data, &rsa_sig).map_err(Into::into)
+            }
+            other => bail!("unsupported RSA signature algorithm {other}"),
+        };
+    }
+    signature::Verifier::verify(key, data, sig).map_err(Into::into)
 }
 
 /// Smallest accepted RSA modulus.

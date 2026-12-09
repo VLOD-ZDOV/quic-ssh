@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use signature::Verifier;
 use ssh_key::public::{Ed25519PublicKey, KeyData};
 use tracing::warn;
 
@@ -144,7 +143,7 @@ impl Checker<'_> {
             return Err(format!("{} signature for a {} key", sig.algorithm(), offered.signing_key().algorithm()));
         }
         let data = auth_data(&self.exporter, self.login.user, key);
-        offered.signing_key().verify(&data, &sig).map_err(|_| "signature does not verify".to_string())?;
+        crate::keys::verify_ssh_signature(offered.signing_key(), &data, &sig).map_err(|_| "signature does not verify".to_string())?;
         if let Some(flags) = authkeys::security_key_flags(&sig) {
             if grant.require_presence && flags & 0x01 == 0 {
                 return Err("security key was not touched (user presence required)".into());

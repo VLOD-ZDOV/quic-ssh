@@ -12,7 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const ALPN: &[u8] = b"qsh/1";
 /// Offered (never selected) by clients that want the server's host certificate.
 pub const ALPN_HOST_CERT: &[u8] = b"qsh-host-cert";
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
+/// From this protocol version: unreliable UDP forwarding over QUIC datagrams.
+pub const UDP_FORWARD: u32 = 14;
 /// From this protocol version: `Request::Glob` (wildcards in remote paths).
 pub const GLOB: u32 = 13;
 /// From this version (qsh 2.0) both sides have the post-quantum key exchange
@@ -206,6 +208,16 @@ pub enum Request {
     /// The paths that `pattern` (with `*` and `?`) names on the server:
     /// answered with `Reply::Matches`.
     Glob { pattern: String },
+    // --- protocol version 14 ---
+    /// Unreliable UDP forward (`-L udp://...`): register `flow_id` to exchange
+    /// datagrams with `host:port` over QUIC DATAGRAM frames (`[flow_id: 4B BE][payload]`).
+    /// Closing this stream ends the flow.
+    DirectUdp { flow_id: u32, host: String, port: u16 },
+    /// Listen on a UDP port on the server (`-R udp://...`). Answered with
+    /// `Reply::Bound`; incoming peers open [`Opened::ForwardedUdp`] control
+    /// streams and exchange datagrams over QUIC DATAGRAM frames. Closing this
+    /// stream cancels the forward.
+    RemoteUdpForward { bind: String, port: u16 },
 }
 
 /// The file transfers that can be compressed. A type of its own, not a
@@ -274,6 +286,27 @@ pub enum Opened {
     /// A program on the server opened the forwarded X11 display; raw bytes
     /// of the X11 protocol follow.
     X11 { origin: String },
+    // --- protocol version 14 ---
+    /// A UDP peer sent a packet to a `-R udp://...` listener on `port` from
+    /// `origin`; datagrams for `flow_id` follow over QUIC DATAGRAM frames.
+    ForwardedUdp { flow_id: u32, port: u16, origin: String },
+}
+
+/// Encodes one unreliable UDP forwarding datagram: `[flow_id: 4B BE][payload]`.
+pub fn pack_udp_datagram(flow_id: u32, payload: &[u8]) -> bytes::Bytes {
+    let mut buf = bytes::BytesMut::with_capacity(4 + payload.len());
+    buf.extend_from_slice(&flow_id.to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf.freeze()
+}
+
+/// Decodes one unreliable UDP forwarding datagram into `(flow_id, payload)`.
+pub fn unpack_udp_datagram(data: &[u8]) -> Option<(u32, &[u8])> {
+    if data.len() < 4 {
+        return None;
+    }
+    let flow_id = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    Some((flow_id, &data[4..]))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -856,5 +889,13 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
         assert!(read_msg::<_, Reply>(&mut b).await.is_err());
+    }
+
+    #[test]
+    fn udp_datagram_roundtrip() {
+        let pkt = pack_udp_datagram(0x8000_0042, b"hello udp");
+        assert_eq!(unpack_udp_datagram(&pkt), Some((0x8000_0042, b"hello udp".as_slice())));
+        assert_eq!(unpack_udp_datagram(b"123"), None);
+        assert_eq!(unpack_udp_datagram(&pack_udp_datagram(1, b"")), Some((1, b"".as_slice())));
     }
 }

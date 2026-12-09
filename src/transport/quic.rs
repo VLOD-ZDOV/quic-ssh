@@ -47,6 +47,9 @@ fn transport_config(server: bool, alive: Option<super::Alive>) -> Arc<TransportC
     // BBR instead of the default Cubic: it does not treat random loss (Wi-Fi,
     // mobile) as congestion; with 1% loss it keeps ~2x the throughput of Cubic.
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // Enable RFC 9221 unreliable datagrams for UDP forwarding.
+    t.datagram_receive_buffer_size(Some(1 << 20));
+    t.datagram_send_buffer_size(1 << 20);
     Arc::new(t)
 }
 
@@ -57,7 +60,7 @@ pub fn server_endpoint(tls: Arc<rustls::ServerConfig>, addr: SocketAddr, alive: 
     Ok(Endpoint::server(cfg, addr)?)
 }
 
-fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection) -> Result<Conn> {
+fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection, post_quantum: bool) -> Result<Conn> {
     let certs = conn
         .peer_identity()
         .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
@@ -67,7 +70,7 @@ fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection) -> Result<Conn> {
         .map_err(|_| anyhow::anyhow!("TLS exporter failed"))?;
     let remote = conn.remote_address();
     let local_ip = conn.local_ip();
-    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, conn }), peer_key, exporter, remote, local_ip, hops: Vec::new(), server_version: 3, host_cert })
+    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, conn }), peer_key, exporter, remote, local_ip, hops: Vec::new(), server_version: 3, host_cert, post_quantum })
 }
 
 /// `local`: the address to send from (`-b`/`-B`); any if `None`.
@@ -81,13 +84,17 @@ pub async fn connect(tls: Arc<rustls::ClientConfig>, addr: SocketAddr, local: Op
     let endpoint = Endpoint::client(bind)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport_config(false, None));
+    let before = crate::pq::completed();
     let conn = endpoint.connect_with(cfg, addr, crate::tls::SERVER_NAME)?.await?;
-    finish(Some(endpoint), conn)
+    let post_quantum = crate::pq::completed() > before;
+    finish(Some(endpoint), conn, post_quantum)
 }
 
 pub async fn accept(incoming: quinn::Incoming) -> Result<Conn> {
+    let before = crate::pq::completed();
     let conn = incoming.await.context("quic handshake failed")?;
-    finish(None, conn)
+    let post_quantum = crate::pq::completed() > before;
+    finish(None, conn, post_quantum)
 }
 
 impl QuicConn {
@@ -101,6 +108,24 @@ impl QuicConn {
             Ok((s, r)) => Some((Box::new(s), Box::new(r))),
             Err(e) => {
                 tracing::debug!("quic connection ended: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    pub fn send_datagram(&self, data: bytes::Bytes) -> Result<()> {
+        self.conn.send_datagram(data).map_err(|e| anyhow::anyhow!("datagram send failed: {e}"))
+    }
+
+    pub async fn recv_datagram(&self) -> Option<bytes::Bytes> {
+        match self.conn.read_datagram().await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::debug!("quic datagram ended: {e}");
                 None
             }
         }

@@ -216,16 +216,20 @@ impl Keyring {
 /// private key, so its own RSA signing always fails.
 fn sign_with(key: &PrivateKey, data: &[u8]) -> Result<ssh_key::Signature> {
     if let ssh_key::private::KeypairData::Rsa(kp) = key.key_data() {
-        use signature::{RandomizedSigner, SignatureEncoding};
-        let big = |m: &ssh_key::Mpint| rsa::BigUint::from_bytes_be(m.as_positive_bytes().unwrap_or_default());
-        let private = rsa::RsaPrivateKey::from_components(
-            big(&kp.public.n),
-            big(&kp.public.e),
-            big(&kp.private.d),
-            vec![big(&kp.private.p), big(&kp.private.q)],
+        use rsa::signature::{SignatureEncoding, Signer};
+        let big = |m: &ssh_key::Mpint| -> Result<rsa::BoxedUint> {
+            let b = m.as_positive_bytes().context("invalid RSA key component")?;
+            rsa::BoxedUint::from_be_slice(b, (b.len() as u32).saturating_mul(8))
+                .map_err(|e| anyhow::anyhow!("invalid RSA key component: {e}"))
+        };
+        let private = rsa::PrivateKey::from_components(
+            big(&kp.public.n)?,
+            big(&kp.public.e)?,
+            big(&kp.private.d)?,
+            vec![big(&kp.private.p)?, big(&kp.private.q)?],
         )?;
         let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(private);
-        let sig = signer.try_sign_with_rng(&mut rand::rngs::OsRng, data)?;
+        let sig = signer.try_sign(data)?;
         return Ok(ssh_key::Signature::new(Algorithm::Rsa { hash: Some(ssh_key::HashAlg::Sha512) }, sig.to_vec())?);
     }
     Ok(signature::Signer::try_sign(key, data)?)

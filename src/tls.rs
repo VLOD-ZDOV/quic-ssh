@@ -29,13 +29,26 @@ fn provider() -> Arc<CryptoProvider> {
     provider_for(false)
 }
 
-/// `post_quantum_only`: no other key exchange, so the handshake with a peer
-/// that lacks the hybrid one fails.
+/// `post_quantum_only`: no other key exchange and only 256-bit AEADs, so
+/// the handshake with a peer that lacks the hybrid one fails.
 fn provider_for(post_quantum_only: bool) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     if post_quantum_only {
         provider.kx_groups.clear();
+        // 256-bit symmetric keys preserve 128-bit security against Grover's algorithm.
+        provider.cipher_suites.retain(|cs| {
+            matches!(
+                cs.suite(),
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            )
+        });
     }
+    provider.cipher_suites.sort_by_key(|cs| match cs.suite() {
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 => 0,
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 1,
+        _ => 2,
+    });
     provider.kx_groups.insert(0, crate::pq::X25519_MLKEM768);
     Arc::new(provider)
 }
@@ -376,6 +389,16 @@ mod tests {
         assert_eq!(group(&c, &s), NamedGroup::X25519MLKEM768);
         let (c, s) = handshake(Arc::new(new_client()), strict_server);
         assert_eq!(group(&c, &s), NamedGroup::X25519MLKEM768);
+        assert_eq!(c.negotiated_cipher_suite().unwrap().suite(), rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+
+        let strict_suites: Vec<_> = provider_for(true).cipher_suites.iter().map(|cs| cs.suite()).collect();
+        assert_eq!(
+            strict_suites,
+            vec![
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
     }
 
     /// The client's certificate goes out only after the host check: a
