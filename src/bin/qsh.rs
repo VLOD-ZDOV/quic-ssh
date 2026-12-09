@@ -781,6 +781,20 @@ fn update(version: Option<&str>) -> Result<i32> {
     }
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).context("cannot find this qsh")?;
     let dir = exe.parent().context("cannot find this qsh")?;
+    // Windows PowerShell's Join-Path rejects `\\?\` extended-length paths from canonicalize().
+    #[cfg(windows)]
+    let dir_buf = {
+        let s = dir.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{unc}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(rest)
+        } else {
+            dir.to_path_buf()
+        }
+    };
+    #[cfg(windows)]
+    let dir = dir_buf.as_path();
     let base = match version {
         Some(v) => format!("{RELEASES}/download/{v}"),
         None => format!("{RELEASES}/latest/download"),

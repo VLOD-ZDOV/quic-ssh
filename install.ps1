@@ -4,12 +4,47 @@
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+
+    function Normalize-WinPath([string]$p) {
+        if ([string]::IsNullOrEmpty($p)) { return $p }
+        if ($p -match '^\\\\\?\\UNC\\(.*)$') { return '\\' + $Matches[1].TrimEnd('\') }
+        if ($p -match '^\\\\\?\\(.*)$') { return $Matches[1].TrimEnd('\') }
+        return $p.TrimEnd('\')
+    }
+
+    function Get-Sha256Hex([string]$file) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $fs = [IO.File]::OpenRead($file)
+            try {
+                $hash = $sha.ComputeHash($fs)
+                return ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $fs.Dispose()
+            }
+        } finally {
+            $sha.Dispose()
+        }
+    }
+
+    function Expand-Zip([string]$zip, [string]$dest) {
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+        } catch {
+            Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+        }
+    }
 
     $repo = 'VLOD-ZDOV/quic-ssh'
     $name = 'qsh-x86_64-windows'
-    $dir = if ($env:QSH_BIN_DIR) { $env:QSH_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\qsh' }
-    $exe = Join-Path $dir 'qsh.exe'
+    $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+    if (-not $localAppData -and $HOME) { $localAppData = [IO.Path]::Combine($HOME, 'AppData', 'Local') }
+    $dir = if ($env:QSH_BIN_DIR) { Normalize-WinPath $env:QSH_BIN_DIR } else { [IO.Path]::Combine($localAppData, 'Programs', 'qsh') }
+    $exe = [IO.Path]::Combine($dir, 'qsh.exe')
 
     if ($env:QSH_VERSION) {
         $tag = $env:QSH_VERSION
@@ -20,12 +55,11 @@
             $req = [Net.WebRequest]::Create("https://github.com/$repo/releases/latest")
             $req.Method = 'HEAD'
             $resp = $req.GetResponse()
-            $resp.ResponseUri.Segments[-1]
-            $resp.Close()
+            try { $resp.ResponseUri.Segments[-1].TrimEnd('/') } finally { $resp.Close() }
         } catch { $null }
         $url = "https://github.com/$repo/releases/latest/download"
     }
-    if ($tag -and (Test-Path $exe)) {
+    if ($tag -and (Test-Path -LiteralPath $exe)) {
         # qsh prints its version on stderr, like ssh -V, which Windows PowerShell turns into errors.
         $psi = New-Object Diagnostics.ProcessStartInfo $exe, '--version'
         $psi.UseShellExecute = $false
@@ -41,40 +75,44 @@
         }
     }
 
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
-    New-Item -ItemType Directory $tmp | Out-Null
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), [IO.Path]::GetRandomFileName())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         Write-Host "Downloading $name.zip"
-        Invoke-WebRequest "$url/$name.zip" -OutFile "$tmp\$name.zip" -UseBasicParsing
+        $zipPath = [IO.Path]::Combine($tmp, "$name.zip")
+        $sumsPath = [IO.Path]::Combine($tmp, 'SHA256SUMS')
+        Invoke-WebRequest -Uri "$url/$name.zip" -OutFile $zipPath -UseBasicParsing
         # QSH_SUMS: a SHA256SUMS that `qsh update` has checked the release signature of.
-        if ($env:QSH_SUMS) { Copy-Item $env:QSH_SUMS "$tmp\SHA256SUMS" }
-        else { Invoke-WebRequest "$url/SHA256SUMS" -OutFile "$tmp\SHA256SUMS" -UseBasicParsing }
-        $line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match "\s\*?$name\.zip$" } | Select-Object -First 1
+        if ($env:QSH_SUMS) { Copy-Item -LiteralPath (Normalize-WinPath $env:QSH_SUMS) -Destination $sumsPath }
+        else { Invoke-WebRequest -Uri "$url/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing }
+        $line = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match "\s\*?$([regex]::Escape($name))\.zip$" } | Select-Object -First 1
         if (-not $line) { throw "$name.zip is not in SHA256SUMS" }
-        $want = ($line -split '\s+')[0]
-        if ((Get-FileHash "$tmp\$name.zip" -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch for $name.zip" }
-        Expand-Archive "$tmp\$name.zip" $tmp
+        $want = ($line -split '\s+')[0].ToLowerInvariant()
+        if ((Get-Sha256Hex $zipPath) -ne $want) { throw "checksum mismatch for $name.zip" }
+        Expand-Zip $zipPath $tmp
 
-        New-Item -ItemType Directory -Force $dir | Out-Null
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
         # A running qsh.exe (qsh update) cannot be overwritten, but it can be renamed.
-        Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue
-        if (Test-Path $exe) { Rename-Item $exe 'qsh.exe.old' }
-        Copy-Item "$tmp\$name\qsh.exe" $exe
-        $server = Join-Path $dir 'qshd.exe'
-        if (Test-Path "$tmp\$name\qshd.exe") {
-            Remove-Item "$server.old" -Force -ErrorAction SilentlyContinue
-            if (Test-Path $server) { Rename-Item $server 'qshd.exe.old' }
-            Copy-Item "$tmp\$name\qshd.exe" $server
+        if (Test-Path -LiteralPath "$exe.old") { Remove-Item -LiteralPath "$exe.old" -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $exe) { Rename-Item -LiteralPath $exe -NewName 'qsh.exe.old' }
+        Copy-Item -LiteralPath ([IO.Path]::Combine($tmp, $name, 'qsh.exe')) -Destination $exe -Force
+        $server = [IO.Path]::Combine($dir, 'qshd.exe')
+        $srcServer = [IO.Path]::Combine($tmp, $name, 'qshd.exe')
+        if (Test-Path -LiteralPath $srcServer) {
+            if (Test-Path -LiteralPath "$server.old") { Remove-Item -LiteralPath "$server.old" -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $server) { Rename-Item -LiteralPath $server -NewName 'qshd.exe.old' }
+            Copy-Item -LiteralPath $srcServer -Destination $server -Force
         }
         Write-Host "Installed qsh and qshd to $dir"
 
         $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (-not (($path -split ';') -contains $dir)) {
+        $parts = if ($path) { $path -split ';' | ForEach-Object { $_.TrimEnd('\') } } else { @() }
+        if (-not ($parts -contains $dir)) {
             [Environment]::SetEnvironmentVariable('Path', $(if ($path) { "$path;$dir" } else { $dir }), 'User')
             $env:Path = "$env:Path;$dir"
             Write-Host "Added $dir to your PATH; open a new terminal to use it."
         }
     } finally {
-        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
