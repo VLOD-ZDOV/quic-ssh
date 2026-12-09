@@ -15,4 +15,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit
+      # postcard 1.1.3 pulls heapless 0.7.17; qsh only uses postcard's use-std
+      # feature and never calls Spsc::peek, Deque::make_contiguous, or FindMutView::pop.
+      - run: cargo audit --ignore RUSTSEC-2026-0574 --ignore RUSTSEC-2026-0575 --ignore RUSTSEC-2026-0581
