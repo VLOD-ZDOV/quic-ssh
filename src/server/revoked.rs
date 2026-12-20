@@ -47,31 +47,27 @@ impl Revocation {
     /// changed (it is checked at every login, also for unknown users).
     pub fn load(path: Option<&Path>) -> Revocation {
         use std::sync::{Arc, Mutex};
-        type Cached = Option<((u64, u64, u64, i64, i64), Arc<Revoked>)>;
+        use std::io::Read;
+        // A timestamp cannot identify file contents. Match the digest of
+        // exactly the same snapshot we parse, including after atomic swaps.
+        type Cached = Option<([u8; 32], Arc<Revoked>)>;
         static CACHE: Mutex<Cached> = Mutex::new(None);
         let Some(path) = path else { return Revocation::None };
-        #[cfg(unix)]
-        let stamp = std::fs::metadata(path).ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec())
-        });
-        // No inode on Windows: size and time say whether it changed.
-        #[cfg(not(unix))]
-        let stamp = std::fs::metadata(path).ok().map(|m| {
-            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-            (0, 0, m.len(), t.as_secs() as i64, i64::from(t.subsec_nanos()))
-        });
-        if let (Some(stamp), Some((cached, list))) = (stamp, CACHE.lock().unwrap().as_ref()) {
-            if stamp == *cached {
-                return Revocation::List(list.clone());
-            }
-        }
-        match std::fs::read(path).map_err(anyhow::Error::from).and_then(|data| Revoked::parse(&data)) {
-            Ok(list) => {
-                let list = Arc::new(list);
-                if let Some(stamp) = stamp {
-                    *CACHE.lock().unwrap() = Some((stamp, list.clone()));
+        let load = || -> Result<Arc<Revoked>> {
+            let mut data = Vec::new();
+            crate::platform::trusted_file(path)?.read_to_end(&mut data)?;
+            let stamp: [u8; 32] = Sha256::digest(&data).into();
+            if let Some((cached, list)) = CACHE.lock().unwrap().as_ref() {
+                if stamp == *cached {
+                    return Ok(list.clone());
                 }
+            }
+            let list = Arc::new(Revoked::parse(&data)?);
+            *CACHE.lock().unwrap() = Some((stamp, list.clone()));
+            Ok(list)
+        };
+        match load() {
+            Ok(list) => {
                 Revocation::List(list)
             }
             Err(e) => {
@@ -302,6 +298,23 @@ mod tests {
         let mut out = vec![kind];
         out.extend(string(data));
         out
+    }
+
+    #[test]
+    fn same_size_replacement_refreshes_revocation_and_bad_input_denies() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        let stamp = file.as_file().metadata().unwrap().modified().unwrap();
+        for seed in [1, 2] {
+            let line = ssh_key::PublicKey::from(key(seed)).to_openssh().unwrap();
+            std::fs::write(path, line).unwrap();
+            file.as_file().set_modified(stamp).unwrap();
+            let current = Revocation::load(Some(path));
+            assert!(current.check(&Offered::Key(key(seed))).is_err());
+            assert!(current.check(&Offered::Key(key(3 - seed))).is_ok());
+        }
+        std::fs::write(path, "invalid").unwrap();
+        assert!(matches!(Revocation::load(Some(path)), Revocation::Broken));
     }
 
     #[test]

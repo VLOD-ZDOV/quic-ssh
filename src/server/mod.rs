@@ -118,6 +118,7 @@ fn restart_needed(old: &ServerConfig, new: &ServerConfig) -> Vec<&'static str> {
     for (name, differs) in [
         ("listen", old.listen != new.listen),
         ("tcp", old.tcp != new.tcp),
+        ("http_path", old.http_path != new.http_path),
         ("host_key", old.host_key != new.host_key),
         ("host_certificate", old.host_certificate != new.host_certificate),
         ("max_connections", old.max_connections != new.max_connections),
@@ -303,6 +304,30 @@ fn banner(cfg: &ServerConfig) -> Option<String> {
     }
 }
 
+/// Check explicit trust sources, including per-login overrides. Authentication
+/// opens and checks them again so subsequent updates take effect.
+pub fn validate_trust_files(cfg: &ServerConfig) -> Result<()> {
+    let cas = cfg.trusted_user_ca_keys.iter().chain(cfg.matches.iter()
+        .filter_map(|m| m.trusted_user_ca_keys.as_ref()).filter(|p| *p != std::path::Path::new("none")));
+    for path in cas {
+        let text = crate::platform::trusted_text(path).with_context(|| format!("trusted_user_ca_keys {}", path.display()))?;
+        for (i, line) in text.lines().map(str::trim).enumerate() {
+            if !(line.is_empty() || line.starts_with('#')) {
+                ssh_key::PublicKey::from_openssh(line)
+                    .with_context(|| format!("invalid CA key in {} line {}", path.display(), i + 1))?;
+            }
+        }
+    }
+    let lists = cfg.revoked_keys.iter().chain(cfg.matches.iter()
+        .filter_map(|m| m.revoked_keys.as_ref()).filter(|p| *p != std::path::Path::new("none")));
+    for path in lists {
+        if matches!(revoked::Revocation::load(Some(path)), revoked::Revocation::Broken) {
+            anyhow::bail!("cannot trust revoked_keys {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 /// The host certificate from `host_certificate`, if it is valid for the host key.
 fn host_certificate(cfg: &ServerConfig, host: &Identity) -> Option<Vec<u8>> {
     let path = cfg.host_certificate.as_ref()?;
@@ -320,10 +345,14 @@ fn host_certificate(cfg: &ServerConfig, host: &Identity) -> Option<Vec<u8>> {
 
 /// The host certificate, if clients could accept it: one they would refuse
 /// is worse than none, as they would turn away from a host they know.
-fn load_host_certificate(path: &std::path::Path, host: &Identity) -> Result<ssh_key::Certificate> {
+fn load_host_certificate(path: &std::path::Path, host: &Identity) -> Result<crate::keys::Cert> {
     use ssh_key::certificate::CertType;
     let text = std::fs::read_to_string(path).context("cannot read")?;
-    let cert = ssh_key::Certificate::from_openssh(text.trim()).context("cannot parse")?;
+    let cert = crate::keys::Cert::from_openssh(text.trim()).context("cannot parse")?;
+    crate::keys::key_allowed(cert.signature_key())?;
+    if !cert.critical_options().is_empty() {
+        anyhow::bail!("host certificate must not have critical options");
+    }
     let own = ssh_key::public::KeyData::Ed25519(ssh_key::public::Ed25519PublicKey(host.public().0));
     if cert.cert_type() != CertType::Host || cert.public_key() != &own {
         anyhow::bail!("not a host certificate for this host key");
@@ -367,6 +396,11 @@ pub async fn bind(cfg: &ServerConfig, host: &Identity) -> Result<Listener> {
     let tls = crate::tls::server_config(host, host_certificate(cfg, host), cfg.require_post_quantum)?;
     let alive = (cfg.client_alive_interval > 0)
         .then(|| crate::transport::Alive { interval: Duration::from_secs(cfg.client_alive_interval), count: cfg.client_alive_count_max });
+    if let Some(path) = &cfg.http_path {
+        // Also check the effective address after --listen overrides the file.
+        crate::transport::https::check_backend(cfg.listen, cfg.tcp, path)?;
+        return Listener::bind_http(cfg.listen, tls, path.clone()).await;
+    }
     match Listener::bind(cfg.listen, tls.clone(), cfg.tcp, alive).await {
         Err(e) if cfg.listen.ip() == Ipv6Addr::UNSPECIFIED => {
             debug!("dual-stack bind failed ({e:#}), using IPv4 only");
@@ -1995,6 +2029,28 @@ async fn pair(conn: &Arc<Conn>, state: &State, user: &User, mut send: SendHalf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn config_and_trust_inputs_require_safe_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        std::fs::write(&path, "").unwrap();
+        crate::platform::set_mode(&path, 0o600).unwrap();
+        assert!(ServerConfig::load(&path).is_ok());
+        let mut cfg = ServerConfig { revoked_keys: Some(path.clone()), ..Default::default() };
+        assert!(validate_trust_files(&cfg).is_ok());
+        crate::platform::set_mode(&path, 0o620).unwrap();
+        assert!(ServerConfig::load(&path).is_err());
+        assert!(validate_trust_files(&cfg).is_err());
+        cfg.revoked_keys = None;
+        cfg.matches.push(crate::config::MatchBlock { trusted_user_ca_keys: Some(path.clone()), ..Default::default() });
+        assert!(validate_trust_files(&cfg).is_err());
+        crate::platform::set_mode(&path, 0o600).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        assert!(ServerConfig::load(&link).is_err());
+    }
 
     #[test]
     fn remote_forward_binds_loopback_by_default() {

@@ -38,7 +38,7 @@ impl Location {
         if cfg!(windows) && b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
             return Location::Local(crate::platform::local_path(s));
         }
-        let colon = if let Some(close) = s.find("]:").filter(|_| s.contains('[')) {
+        let colon = if let Some(close) = s.find("]:").filter(|_| s.starts_with('[') || s.split_once("@[").is_some_and(|(u, _)| !u.contains([':', '/']))) {
             Some(close + 1)
         } else {
             s.find(':')
@@ -62,12 +62,23 @@ impl Location {
 /// whether each is a directory. `None` for a path without wildcards, and
 /// for an older server, which gets the path as it is.
 pub async fn glob(conn: &Conn, pattern: &str) -> Result<Option<Vec<(String, bool)>>> {
-    if !crate::pattern::has_wildcard(pattern) || conn.server_version() < crate::proto::GLOB {
+    download_sources(conn, pattern, false).await
+}
+
+/// A recursive copy can name a regular file too. Modern servers can report
+/// its type through the existing Glob request without transferring data.
+pub async fn download_sources(conn: &Conn, pattern: &str, recursive: bool) -> Result<Option<Vec<(String, bool)>>> {
+    let literal = !crate::pattern::has_wildcard(pattern);
+    if conn.server_version() < crate::proto::GLOB || (literal && (!recursive || pattern.is_empty() || pattern.ends_with('/'))) {
         return Ok(None);
     }
     let (mut send, mut recv) = conn.open_bi().await?;
     write_msg(&mut send, &Request::Glob { pattern: pattern.to_string() }).await?;
     match expect_ok(&mut recv).await? {
+        Reply::Matches(found) if literal => match found.as_slice() {
+            [(path, _)] if path == pattern => Ok(Some(found)),
+            _ => bail!("no unique match for {pattern}"),
+        },
         Reply::Matches(found) if found.is_empty() => bail!("{pattern}: no match"),
         Reply::Matches(found) => match found.iter().find(|(path, _)| !named_by(pattern, path)) {
             Some((path, _)) => bail!("the server answered {pattern} with {path:?}, which it does not name"),
@@ -445,6 +456,10 @@ mod tests {
 
     #[test]
     fn parse_locations() {
+        for host in ["box", "user@[::1]"] {
+            let path = "report[1]:data";
+            assert_eq!(Location::parse(&format!("{host}:{path}")), Location::Remote { dest: host.into(), path: path.into() });
+        }
         let remote = |d: &str, p: &str| Location::Remote { dest: d.into(), path: p.into() };
         assert_eq!(Location::parse("alice@example.com:docs/a.txt"), remote("alice@example.com", "docs/a.txt"));
         assert_eq!(Location::parse("example.com:"), remote("example.com", ""));

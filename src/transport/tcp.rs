@@ -23,6 +23,7 @@ enum Cmd {
 }
 
 pub struct TcpConn {
+    pub(super) transport: &'static str,
     cmds: mpsc::Sender<Cmd>,
     incoming: Mutex<mpsc::Receiver<yamux::Stream>>,
     alive: watch::Receiver<bool>,
@@ -229,6 +230,7 @@ where
     let (cmds, incoming, alive) = start(socket, mode, queue.clone());
     Conn {
         inner: Inner::Tcp(TcpConn {
+            transport: "tcp",
             cmds,
             incoming: Mutex::new(incoming),
             alive,
@@ -251,7 +253,7 @@ where
 /// (sleep, a changed network, a NAT that forgot the connection) is noticed
 /// after about a minute instead of never (or a quarter of an hour), on both sides.
 /// `alive`: the server's own probe interval and count instead.
-fn keep_alive(sock: &TcpStream, alive: Option<super::Alive>) {
+pub(super) fn keep_alive(sock: &TcpStream, alive: Option<super::Alive>) {
     use std::time::Duration;
     let (time, interval, retries) = match alive {
         Some(a) => (a.interval, a.interval, a.count.max(1)),
@@ -312,6 +314,13 @@ pub async fn accept(tls: Arc<rustls::ServerConfig>, sock: TcpStream, addr: Socke
     sock.set_nodelay(true)?;
     keep_alive(&sock, alive);
     let local_ip = sock.local_addr().ok().map(|a| a.ip());
+    accept_stream(tls, sock, addr, local_ip).await
+}
+
+pub(super) async fn accept_stream<S>(tls: Arc<rustls::ServerConfig>, sock: S, addr: SocketAddr, local_ip: Option<std::net::IpAddr>) -> Result<Conn>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let stream = tokio_rustls::TlsAcceptor::from(tls).accept(sock).await?;
     let info = tls_info(stream.get_ref().1)?;
     Ok(finish(stream, Mode::Server, info, addr, local_ip))

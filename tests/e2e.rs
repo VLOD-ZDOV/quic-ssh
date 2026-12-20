@@ -306,6 +306,10 @@ fn copy_roundtrip() {
         assert!(out.status.success(), "download {t}: {}", stderr(&out));
         assert_eq!(std::fs::read(&back).unwrap(), data);
     }
+    let file = c.home.path().join("recursive-file");
+    let out = c.run(&["cp", "-r", "-p", &port, &format!("{}:copy-quic.bin", dest()), file.to_str().unwrap()]);
+    assert!(out.status.success(), "recursive download of a file: {}", stderr(&out));
+    assert_eq!(std::fs::read(file).unwrap(), data);
     // Upload into a directory keeps the file name; missing remote files are reported.
     std::fs::create_dir(s.home.path().join("inbox")).unwrap();
     let remote_dir = format!("{}:inbox/", dest());
@@ -612,6 +616,53 @@ fn remote_udp_forwarding_over_quic() {
 
 /// `--save NAME` at the end of a long command keeps it for `qsh NAME` and
 /// `qsh ui`, and still connects.
+#[test]
+fn config_dump_is_validated_without_connecting_or_forking() {
+    let c = Client::new();
+    let home = c.home.path();
+    let conf = home.join("client.conf");
+    std::fs::write(&conf, "Match exec \"printf x >>count && printf NOISE\"\n Port 2222\n").unwrap();
+    qsh::platform::set_mode(&conf, 0o600).unwrap();
+    let run = |args: &[&str]| c.cmd(&["--full", "-G", "-F", "client.conf"])
+        .current_dir(home).args(args).output().unwrap();
+    let out = run(&["-fN", "-L", "1234:host:80", "box"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read(home.join("count")).unwrap(), b"x");
+    let text = stdout(&out);
+    assert!(!text.contains("NOISE"));
+    assert!(text.contains("localforward 1234 [host]:80\n"));
+    assert!(text.contains("requesttty no\n"));
+    let out = run(&["-oClearAllForwardings=yes", "-L", "1234:host:80", "box"]);
+    assert!(!stdout(&out).contains("localforward"));
+    assert!(!run(&["-L", "bad", "box"]).status.success());
+    assert!(!run(&["-s", "box"]).status.success());
+    assert!(!run(&["-oRemoteCommand=id", "box", "id"]).status.success());
+    std::fs::write(home.join("none"), "Port 4567\n").unwrap();
+    let out = c.cmd(&["--full", "-G", "-F", "none", "box"]).current_dir(home).output().unwrap();
+    assert!(stdout(&out).contains("port 22\n"));
+    assert!(!c.run(&["-G", "-F", home.join("missing").to_str().unwrap(), "box"]).status.success());
+}
+
+#[test]
+fn save_keeps_resolved_target_and_failed_replacement_leaves_profile_intact() {
+    let c = Client::new();
+    let args = ["-G", "-F", "none"];
+    let run = |opts: &[&str]| c.cmd(&args).args(opts).output().unwrap();
+    let before = run(&["--save", "demo", "-tt", "-l", "alice", "-p", "2222", "bob@box:3333"]);
+    assert!(before.status.success(), "{}", stderr(&before));
+    let saved = c.home.path().join(".config/qsh/ui-hosts");
+    let original = std::fs::read(&saved).unwrap();
+    let after = run(&["demo"]);
+    for expected in ["user alice", "hostname box", "port 2222", "requesttty force"] {
+        assert!(stdout(&before).lines().any(|l| l == expected));
+        assert!(stdout(&after).lines().any(|l| l == expected));
+    }
+    for invalid in ["-oBatchMode=maybe", "-oSessionType=invalid", "-oPort=0", "-oControlMaster=ask"] {
+        assert!(!run(&["--save", "demo", "--force", invalid, "bad"]).status.success());
+        assert_eq!(std::fs::read(&saved).unwrap(), original);
+    }
+}
+
 #[test]
 fn save_keeps_a_command_line_for_later() {
     let s = Server::start();
@@ -1230,6 +1281,13 @@ fn full_mode_hands_over_to_ssh_and_scp() {
         assert_eq!(out.status.code(), Some(255), "{}", stderr(&out));
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4, "ssh ran");
     }
+    // An ssh config command is not appended again to the remote argv.
+    qsh_config("Host remote\n IdentityFile \"a key\"\n");
+    std::fs::write(c.home.path().join(".ssh/config"), "Host remote\n ProxyJump gate\n RemoteCommand echo test\n").unwrap();
+    let out = run(&["--full", "remote"]);
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().last(), Some("ssh -o IdentityFile=\"a key\" -- remote"));
     // In ssh's own file such a block may not apply: ssh decides.
     qsh_config("");
     let f = c.home.path().join(".ssh/config");
@@ -1846,6 +1904,17 @@ fn remote_forward_dynamic_socks_and_stdio() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(stdout(&out), "echo:stdio");
 
+    // Exercise explicit -W overrides and identical failure policy for -L
+    // from the command line and the config.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let conflict = format!("127.0.0.1:{}:127.0.0.1:{target}", occupied.local_addr().unwrap().port());
+    let stdio = format!("127.0.0.1:{target}");
+    for (clear, exit, ok) in [("yes", "yes", true), ("no", "yes", false), ("no", "no", true)] {
+        let out = c.run(&["-p", &port, "-W", &stdio, "-L", &conflict,
+            &format!("-oClearAllForwardings={clear}"), &format!("-oExitOnForwardFailure={exit}"), &dest()]);
+        assert_eq!(out.status.success(), ok, "clear={clear} exit={exit}: {}", stderr(&out));
+    }
+
     // -R: the server listens, connections come back to the client side.
     let remote_port = free_port();
     let socks_port = free_port();
@@ -2199,6 +2268,23 @@ fn user_certificates() {
     assert!(!q(&wrong, "true").status.success(), "certificate for another principal accepted");
     let out = q(&forever, "echo forever");
     assert_eq!(stdout(&out), "forever\n", "a certificate valid forever: {}", stderr(&out));
+
+    // A time-limited RSA CA signature must enforce the same restrictions.
+    let rsa = keygen(keys.path(), "rsa-ca", "rsa");
+    let signed = keygen(keys.path(), "rsa-signed", "ed25519");
+    let rsa_ca = public(&rsa);
+    let (rsa_server, rsa_client) = server_with_keys("", &[format!("cert-authority {rsa_ca}")]);
+    for (option, permitted) in [("source-address=127.0.0.1/32", true), ("source-address=192.0.2.1/32", false)] {
+        let out = Command::new("ssh-keygen")
+            .args(["-q", "-s", rsa.to_str().unwrap(), "-I", "test-rsa", "-V", "-5m:+1h", "-n", &user(),
+                "-O", "force-command=echo restricted", "-O", option])
+            .arg(format!("{}.pub", signed.display())).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let out = rsa_client.run(&["--accept-new-host", "-o", "BatchMode=yes", "-p", &rsa_server.port.to_string(),
+            "-i", signed.to_str().unwrap(), &dest(), "echo other"]);
+        assert_eq!(out.status.success(), permitted, "{}", stderr(&out));
+        if permitted { assert_eq!(stdout(&out), "restricted\n"); }
+    }
 
     // Trusted by the user through a cert-authority line.
     let (s, c) = server_with_keys("", &[format!("cert-authority,principals=\"somebody-else\" {}", public(&ca))]);
@@ -2670,13 +2756,15 @@ fn host_certificates() {
     }
     let keys = tempfile::tempdir().unwrap();
     let ca = keygen(keys.path(), "host_ca", "ed25519");
-    let start = |principal: &str| {
+    let start = |principal: &str, forever: bool| {
         let home = tempfile::tempdir().unwrap();
         let out = Command::new(QSHD).arg("init").env("HOME", home.path()).output().unwrap();
         assert!(out.status.success(), "qshd init: {}", stderr(&out));
         let host_pub = home.path().join(".config/qsh/host_ed25519.pub");
-        let out = Command::new("ssh-keygen")
-            .args(["-q", "-s", ca.to_str().unwrap(), "-I", "test-host", "-h", "-n", principal, "-V", "-5m:+1h"])
+        let mut sign = Command::new("ssh-keygen");
+        sign.args(["-q", "-s", ca.to_str().unwrap(), "-I", "test-host", "-h", "-n", principal]);
+        if !forever { sign.args(["-V", "-5m:+1h"]); }
+        let out = sign
             .arg(&host_pub)
             .output()
             .unwrap();
@@ -2693,12 +2781,15 @@ fn host_certificates() {
         c.run(&["-o", "StrictHostKeyChecking=yes", "-p", &s.port.to_string(), &dest(), "echo", "trusted"])
     };
     // Signed for this host name: trusted without any prompt or known_hosts entry.
-    let good = start("127.0.0.1");
+    let unlimited = start("127.0.0.1", true);
+    let out = login(&unlimited);
+    assert_eq!(stdout(&out), "trusted\n", "{}", stderr(&out));
+    let good = start("127.0.0.1", false);
     let out = login(&good);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "trusted\n");
     // Signed for another name: not trusted (StrictHostKeyChecking=yes refuses).
-    let other = start("other.example.com");
+    let other = start("other.example.com", false);
     assert!(!login(&other).status.success(), "certificate for another host accepted");
     // A revoked CA is not trusted either.
     let mut text = std::fs::read_to_string(&known).unwrap();
@@ -4734,4 +4825,166 @@ fn config_check_warns_about_what_cannot_work() {
     let empty = tempfile::tempdir().unwrap();
     let out = Command::new(QSHD).arg("-t").env("HOME", empty.path()).output().unwrap();
     assert!(out.status.success() && stderr(&out).contains("not found, using the defaults"), "{}", stderr(&out));
+}
+
+/// No external network, DNS or trust-store changes. The same proxy and
+/// qshd are used for all requests. CI also runs ignored tests without proxies.
+#[test]
+#[ignore = "requires CADDY pointing to a Caddy executable with HTTP/3"]
+fn native_caddy_tunnel() {
+    proxy_tunnel("CADDY");
+}
+
+#[test]
+#[ignore = "requires NGINX pointing to nginx with HTTP/2 and HTTP/3"]
+fn native_nginx_tunnel() {
+    proxy_tunnel("NGINX");
+}
+
+fn proxy_tunnel(kind: &str) {
+    let Some(program) = std::env::var_os(kind) else {
+        eprintln!("skipping proxy test, set {kind} to the absolute executable path");
+        return;
+    };
+    struct Proxy(Child);
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let s = Server::start_with("127.0.0.1", "listen = '127.0.0.1:0'\nhttp_path = '/qshdpath'\n");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ca = root.join("test.pem");
+    std::fs::write(&ca, key.cert.pem()).unwrap();
+    std::fs::write(root.join("test.key"), key.signing_key.serialize_pem()).unwrap();
+    let port = free_port();
+    let fallback = loop {
+        let other = free_port();
+        if other != port { break other; }
+    };
+    let proxy_log = root.join("proxy.log");
+    let log = || std::fs::read_to_string(&proxy_log).unwrap();
+    let mut cmd = Command::new(program);
+    if kind == "NGINX" {
+        std::fs::create_dir(root.join("logs")).unwrap();
+        std::fs::write(root.join("nginx.conf"), format!(r#"
+daemon off;
+master_process off;
+error_log stderr;
+events {{}}
+http {{
+    access_log /dev/stderr;
+    server {{
+        listen 127.0.0.1:{port} ssl;
+        listen 127.0.0.1:{port} quic reuseport;
+        listen 127.0.0.1:{fallback} ssl;
+        server_name localhost;
+        http2 on;
+        http3 on;
+        ssl_certificate test.pem;
+        ssl_certificate_key test.key;
+        location = /qshdpath {{
+            proxy_pass http://127.0.0.1:{};
+            proxy_http_version 2;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            client_max_body_size 0;
+        }}
+    }}
+}}
+"#, s.port)).unwrap();
+        cmd.arg("-p").arg(root).args(["-c", "nginx.conf"]);
+    } else {
+        let caddyfile = format!(r#"{{
+    admin off
+    auto_https off
+    servers 127.0.0.1:{fallback} {{
+        protocols h1 h2
+    }}
+}}
+https://localhost:{port}, https://localhost:{fallback} {{
+    bind 127.0.0.1
+    tls test.pem test.key
+    log
+    handle /qshdpath {{
+        reverse_proxy h2c://127.0.0.1:{}
+    }}
+    handle {{
+        respond "website" 200
+    }}
+}}
+"#, s.port);
+        std::fs::write(root.join("Caddyfile"), caddyfile).unwrap();
+        cmd.args(["run", "--config", "Caddyfile"]);
+    }
+    let mut proxy = Proxy(cmd.current_dir(root)
+        .env("HOME", root).env("XDG_DATA_HOME", root).env("XDG_CONFIG_HOME", root)
+        .stderr(std::fs::File::create(&proxy_log).unwrap()).stdout(Stdio::null()).spawn().unwrap());
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(proxy.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(5), "{}", log());
+        sleep(Duration::from_millis(20));
+    }
+    let c = Client::new();
+    let config = c.home.path().join(".config/qsh");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config"), format!(
+        "Host site\n  HostName localhost\n  Port {port}\n  HTTPSPath /qshdpath\nHost *\n  AddressFamily inet\n  HTTPSCAFile {}\n",
+        ca.display())).unwrap();
+    let url = format!("https://localhost:{port}/qshdpath");
+    let out = c.cmd(&["--transport", "quic", "pair", &url]).env("QSH_PAIR_CODE", s.pair_code()).output().unwrap();
+    assert!(out.status.success(), "pair: {}\n{}\n{}", stderr(&out), log(), s.log());
+    for (mode, target, proto) in [("quic", url.as_str(), "HTTP/3"), ("tcp", "site", "HTTP/2"), ("auto", "site", "HTTP/3")] {
+        let out = c.run(&["-v", "--transport", mode, target, "echo connected"]);
+        assert!(out.status.success(), "{mode}: {}\n{}\n{}", stderr(&out), log(), s.log());
+        assert_eq!(stdout(&out), "connected\n");
+        assert!(stderr(&out).contains(proto), "{}", stderr(&out));
+    }
+    // Multiple simultaneous POSTs may share Caddy's h2c connection. Both
+    // directions exceed the flow-control windows and carry arbitrary bytes.
+    std::thread::scope(|scope| {
+        for mode in ["quic", "tcp"] {
+            let c = &c;
+            scope.spawn(move || {
+                let data: Vec<u8> = (0..=255).cycle().take(1024 * 1024).collect();
+                let mut child = c.cmd(&["-T", "--transport", mode, "site", "cat"])
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+                let mut input = child.stdin.take().unwrap();
+                let bytes = data.clone();
+                let writer = std::thread::spawn(move || input.write_all(&bytes));
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{mode}: {}", stderr(&out));
+                writer.join().unwrap().unwrap();
+                assert_eq!(out.stdout.len(), data.len(), "{mode}");
+                assert!(out.stdout == data, "{mode}: corrupted payload");
+            });
+        }
+    });
+    let out = c.run(&["--save", "web", &url, "true"]);
+    assert!(out.status.success(), "save: {}", stderr(&out));
+    let out = c.run(&["-G", "web"]);
+    assert!(out.status.success() && stdout(&out).contains("httpspath /qshdpath"), "{} {}", stdout(&out), stderr(&out));
+    let original = c.home.path().join("payload.bin");
+    let copy = c.home.path().join("copy.bin");
+    let data = pseudo_random(1024 * 1024 + 123);
+    std::fs::write(&original, &data).unwrap();
+    let out = c.run(&["cp", "--transport", "quic", original.to_str().unwrap(), "web:payload.bin"]);
+    assert!(out.status.success(), "upload: {}", stderr(&out));
+    let out = c.run(&["cp", "--transport", "tcp", "site:payload.bin", copy.to_str().unwrap()]);
+    assert!(out.status.success(), "download: {}", stderr(&out));
+    assert!(std::fs::read(copy).unwrap() == data);
+    let url2 = format!("https://localhost:{fallback}/qshdpath");
+    let out = c.run(&["-v", "--accept-new-host", &url2, "echo fallback"]);
+    assert!(out.status.success() && stderr(&out).contains("HTTP/2"), "{}\n{}", stderr(&out), log());
+    assert_eq!(stdout(&out), "fallback\n");
+    let wrong = format!("https://localhost:{port}/wrong");
+    let out = c.run(&["--transport", "tcp", &wrong, "echo wrong"]);
+    assert!(!out.status.success() && stderr(&out).contains(if kind == "NGINX" { "404" } else { "did not return a qsh stream" }), "{}", stderr(&out));
+    let out = Client::new().run(&["-4", "--transport", "tcp", &url, "echo untrusted"]);
+    assert!(!out.status.success() && stderr(&out).contains("certificate"), "{}", stderr(&out));
+    assert!(log().contains("HTTP/3.0") && log().contains("HTTP/2.0"), "{}", log());
 }

@@ -28,6 +28,13 @@
 #     RemoteForward 9000 localhost:3000
 #     DynamicForward 1080
 
+# Native HTTPS via Caddy or Nginx. HTTP/3 first, then HTTP/2 (see docs/caddy.ru.md).
+# Host site-qsh
+#     HostName site.com
+#     Port 443
+#     HTTPSPath /qshdpath
+#     HTTPSCAFile ~/.config/qsh/site-ca.pem  # only for a private CA
+
 # Through another host (qsh runs over a connection to it).
 # Host inner
 #     ProxyJump work

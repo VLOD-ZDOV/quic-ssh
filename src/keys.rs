@@ -312,9 +312,8 @@ impl Cert {
             if now < self.cert.valid_after() || now >= self.cert.valid_before() {
                 bail!("certificate is not valid at this time");
             }
-            if !self.cert.critical_options().is_empty() {
-                bail!("unsupported critical options in certificate");
-            }
+            // As with other CAs the caller enforces critical options:
+            // user grants in authkeys and no critical options for hosts.
             return Ok(());
         }
         Ok(self.cert.validate_at(now, ca_fingerprints)?)

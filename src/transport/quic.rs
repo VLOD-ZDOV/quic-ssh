@@ -60,7 +60,12 @@ pub fn server_endpoint(tls: Arc<rustls::ServerConfig>, addr: SocketAddr, alive: 
     Ok(Endpoint::server(cfg, addr)?)
 }
 
-fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection, post_quantum: bool) -> Result<Conn> {
+fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection) -> Result<Conn> {
+    // Read only this completed handshake, even when many dials race.
+    let data = conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn_proto::crypto::rustls::HandshakeData>().ok())
+        .ok_or_else(|| anyhow::anyhow!("missing QUIC handshake metadata"))?;
+    let post_quantum = data.negotiated_key_exchange_group == rustls::NamedGroup::X25519MLKEM768;
     let certs = conn
         .peer_identity()
         .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
@@ -84,17 +89,13 @@ pub async fn connect(tls: Arc<rustls::ClientConfig>, addr: SocketAddr, local: Op
     let endpoint = Endpoint::client(bind)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport_config(false, None));
-    let before = crate::pq::completed();
     let conn = endpoint.connect_with(cfg, addr, crate::tls::SERVER_NAME)?.await?;
-    let post_quantum = crate::pq::completed() > before;
-    finish(Some(endpoint), conn, post_quantum)
+    finish(Some(endpoint), conn)
 }
 
 pub async fn accept(incoming: quinn::Incoming) -> Result<Conn> {
-    let before = crate::pq::completed();
     let conn = incoming.await.context("quic handshake failed")?;
-    let post_quantum = crate::pq::completed() > before;
-    finish(None, conn, post_quantum)
+    finish(None, conn)
 }
 
 impl QuicConn {
@@ -148,4 +149,23 @@ impl QuicConn {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(20), endpoint.wait_idle()).await;
         }
     }
+}
+
+#[tokio::test]
+async fn concurrent_handshakes_report_their_own_group() {
+    use crate::{keys::Identity, tls};
+
+    async fn pair(config: Arc<rustls::ServerConfig>) -> Result<(bool, bool)> {
+        let endpoint = server_endpoint(config, (Ipv4Addr::LOCALHOST, 0).into(), None)?;
+        let client = Arc::new(tls::client_config(&Identity::generate())?);
+        let incoming = async { accept(endpoint.accept().await.context("listener closed")?).await };
+        let (c, s) = tokio::try_join!(connect(client, endpoint.local_addr()?, None), incoming)?;
+        Ok((c.post_quantum(), s.post_quantum()))
+    }
+
+    let current = Arc::new(tls::server_config(&Identity::generate(), None, false).unwrap());
+    let legacy = tls::legacy_server_config();
+    let both = async { tokio::try_join!(pair(current), pair(legacy)) };
+    let results = tokio::time::timeout(std::time::Duration::from_secs(10), both).await.unwrap().unwrap();
+    assert_eq!(results, ((true, true), (false, false)));
 }

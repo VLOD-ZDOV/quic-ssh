@@ -1,5 +1,6 @@
 //! Transport abstraction: QUIC (preferred) or TLS-over-TCP with yamux multiplexing.
 
+pub(crate) mod https;
 mod quic;
 #[cfg(unix)]
 pub mod shared;
@@ -241,13 +242,19 @@ impl Conn {
         false
     }
 
+    pub(crate) fn set_http_transport(&mut self, version: &'static str) {
+        if let Inner::Tcp(conn) = &mut self.inner {
+            conn.transport = version;
+        }
+    }
+
     pub fn transport_name(&self) -> &'static str {
         if !self.hops.is_empty() {
             return "tcp via jump host";
         }
         match &self.inner {
             Inner::Quic(_) => "quic",
-            Inner::Tcp(_) => "tcp",
+            Inner::Tcp(c) => c.transport,
             #[cfg(unix)]
             Inner::Shared(c) => c.transport(),
         }
@@ -636,6 +643,7 @@ pub struct Alive {
 
 /// Server listener bound to the same port on UDP (QUIC) and, optionally, TCP.
 pub struct Listener {
+    http: Option<https::Backend>,
     /// `None` where the system cannot do QUIC's UDP (see [`Listener::bind`]).
     quic: Option<quinn::Endpoint>,
     tcp: Option<tokio::net::TcpListener>,
@@ -645,11 +653,18 @@ pub struct Listener {
 
 /// A connection attempt whose handshake has not completed yet.
 pub enum Incoming {
+    Http(tokio::io::DuplexStream, SocketAddr, Arc<rustls::ServerConfig>, std::net::IpAddr),
     Quic(Box<quinn::Incoming>),
     Tcp(tokio::net::TcpStream, SocketAddr, Arc<rustls::ServerConfig>, Option<Alive>),
 }
 
 impl Listener {
+    pub(crate) async fn bind_http(addr: SocketAddr, tls: rustls::ServerConfig, path: String) -> Result<Listener> {
+        let tls = Arc::new(tls);
+        let http = Some(https::Backend::bind(addr, path, tls.clone()).await?);
+        Ok(Listener { http, quic: None, tcp: None, tls, alive: None })
+    }
+
     pub async fn bind(addr: SocketAddr, tls: rustls::ServerConfig, tcp: bool, alive: Option<Alive>) -> Result<Listener> {
         let tls = Arc::new(tls);
         // Port 0: TCP goes on whatever port UDP got so both share one number;
@@ -668,14 +683,14 @@ impl Listener {
             };
             let Some(udp) = &quic else {
                 let l = crate::platform::listen_tcp_dual(addr).with_context(|| format!("cannot listen on tcp {addr}"))?;
-                return Ok(Listener { quic, tcp: Some(l), tls, alive });
+                return Ok(Listener { http: None, quic, tcp: Some(l), tls, alive });
             };
             if !tcp {
-                return Ok(Listener { quic, tcp: None, tls, alive });
+                return Ok(Listener { http: None, quic, tcp: None, tls, alive });
             }
             let tcp_addr = SocketAddr::new(addr.ip(), udp.local_addr()?.port());
             match crate::platform::listen_tcp_dual(tcp_addr) {
-                Ok(l) => return Ok(Listener { quic, tcp: Some(l), tls, alive }),
+                Ok(l) => return Ok(Listener { http: None, quic, tcp: Some(l), tls, alive }),
                 Err(e) if attempt == attempts => return Err(e).with_context(|| format!("cannot listen on tcp {tcp_addr}")),
                 Err(_) => {}
             }
@@ -684,6 +699,7 @@ impl Listener {
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
+        if let Some(http) = &self.http { return Ok(http.addr); }
         match (&self.quic, &self.tcp) {
             (Some(q), _) => Ok(q.local_addr()?),
             (None, Some(t)) => Ok(t.local_addr()?),
@@ -693,6 +709,7 @@ impl Listener {
 
     /// Human-readable list of the active transports.
     pub fn transports(&self) -> &'static str {
+        if self.http.is_some() { return "h2c backend"; }
         match (&self.quic, &self.tcp) {
             (Some(_), Some(_)) => "quic + tcp",
             (Some(_), None) => "quic only",
@@ -701,6 +718,7 @@ impl Listener {
     }
 
     pub async fn accept(&self) -> Result<Incoming> {
+        if let Some(http) = &self.http { return http.accept().await; }
         let tcp_accept = async {
             match &self.tcp {
                 Some(l) => l.accept().await,
@@ -740,7 +758,7 @@ impl Incoming {
     pub fn reject(self) {
         match self {
             Incoming::Quic(i) => i.ignore(),
-            Incoming::Tcp(..) => {}
+            Incoming::Tcp(..) | Incoming::Http(..) => {}
         }
     }
 
@@ -749,7 +767,7 @@ impl Incoming {
     pub fn validated(&self) -> bool {
         match self {
             Incoming::Quic(i) => i.remote_address_validated(),
-            Incoming::Tcp(..) => true,
+            Incoming::Tcp(..) | Incoming::Http(..) => true,
         }
     }
 
@@ -766,7 +784,7 @@ impl Incoming {
     pub fn remote_addr(&self) -> SocketAddr {
         match self {
             Incoming::Quic(i) => i.remote_address(),
-            Incoming::Tcp(_, addr, ..) => *addr,
+            Incoming::Tcp(_, addr, ..) | Incoming::Http(_, addr, ..) => *addr,
         }
     }
 
@@ -775,6 +793,11 @@ impl Incoming {
         let fut = async move {
             match self {
                 Incoming::Quic(i) => quic::accept(*i).await,
+                Incoming::Http(stream, addr, tls, local) => {
+                    let mut conn = tcp::accept_stream(tls, stream, addr, Some(local)).await?;
+                    conn.set_http_transport("h2c");
+                    Ok(conn)
+                }
                 Incoming::Tcp(sock, addr, tls, alive) => tcp::accept(tls, sock, addr, alive).await,
             }
         };

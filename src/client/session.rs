@@ -647,7 +647,7 @@ pub async fn hold(mut conn: Arc<Conn>, reconnect: Option<Reconnect>, forwarder: 
                         anyhow::Ok(())
                     };
                     missed = if matches!(tokio::time::timeout(every, asked).await, Ok(Ok(()))) { 0 } else { missed + 1 };
-                    if missed >= max {
+                    if max != 0 && missed >= max {
                         break;
                     }
                 }
@@ -1176,7 +1176,7 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                 // When a message last arrived (not when the loop got to it), or
                 // a ping was answered.
                 let heard = incoming.last_received().max(*answered.lock().unwrap());
-                let silent = !suspended.load(std::sync::atomic::Ordering::SeqCst) && heard.elapsed() >= alive_interval * alive_max;
+                let silent = alive_max != 0 && !suspended.load(std::sync::atomic::Ordering::SeqCst) && heard.elapsed() >= alive_interval * alive_max;
                 if silent {
                     tracing::debug!("nothing heard from the server for {} s", heard.elapsed().as_secs());
                 }

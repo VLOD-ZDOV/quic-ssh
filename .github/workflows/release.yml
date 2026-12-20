@@ -37,6 +37,8 @@ jobs:
           cp "target/$TARGET/release/qsh" "target/$TARGET/release/qshd" README.md README.ru.md LICENSE "$NAME/"
           cp -r contrib "$NAME/"
           file "$NAME/qsh"
+          mkdir -p "$NAME/docs"
+          cp docs/https.md docs/caddy.ru.md "$NAME/docs/"
           tar czf "$NAME.tar.gz" "$NAME"
       - uses: actions/upload-artifact@v4
         with:
@@ -64,6 +66,8 @@ jobs:
         run: |
           mkdir "$NAME"
           cp "target/$TARGET/release/qsh" "target/$TARGET/release/qshd" README.md README.ru.md LICENSE "$NAME/"
+          mkdir -p "$NAME/docs"
+          cp docs/https.md docs/caddy.ru.md "$NAME/docs/"
           tar czf "$NAME.tar.gz" "$NAME"
       - uses: actions/upload-artifact@v4
         with:
@@ -91,6 +95,8 @@ jobs:
           cp "target/$TARGET/release/qsh" "target/$TARGET/release/qshd" README.md README.ru.md LICENSE "$NAME/"
           cp -r contrib "$NAME/"
           file "$NAME/qsh"
+          mkdir -p "$NAME/docs"
+          cp docs/https.md docs/caddy.ru.md "$NAME/docs/"
           tar czf "$NAME.tar.gz" "$NAME"
       - uses: actions/upload-artifact@v4
         with:
@@ -111,6 +117,8 @@ jobs:
         run: |
           New-Item -ItemType Directory $env:NAME | Out-Null
           Copy-Item target/release/qsh.exe, target/release/qshd.exe, README.md, README.ru.md, LICENSE $env:NAME
+          New-Item -ItemType Directory "$env:NAME/docs" | Out-Null
+          Copy-Item docs/https.md, docs/caddy.ru.md "$env:NAME/docs"
           Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"
       - uses: actions/upload-artifact@v4
         with:

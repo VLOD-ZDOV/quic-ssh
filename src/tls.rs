@@ -277,6 +277,19 @@ pub fn checked_client_config(id: &Identity, check: Option<HostCheck>, post_quant
 }
 
 #[cfg(test)]
+pub(crate) fn legacy_server_config() -> Arc<rustls::ServerConfig> {
+    let old_provider = || Arc::new(rustls::crypto::ring::default_provider());
+    let old_server = rustls::ServerConfig::builder_with_provider(old_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(ClientKeyVerifier { provider: old_provider() }));
+    let (cert, key) = self_signed(&Identity::generate()).unwrap();
+    let mut old_server = old_server.with_single_cert(vec![cert], key).unwrap();
+    old_server.alpn_protocols = vec![ALPN.to_vec()];
+    Arc::new(old_server)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -355,14 +368,7 @@ mod tests {
         assert_eq!(group(&c, &s), NamedGroup::X25519MLKEM768);
 
         // An old server: X25519, and without a second round (HelloRetryRequest).
-        let old_server = rustls::ServerConfig::builder_with_provider(old_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_client_cert_verifier(Arc::new(ClientKeyVerifier { provider: old_provider() }));
-        let (cert, key) = self_signed(&Identity::generate()).unwrap();
-        let mut old_server = old_server.with_single_cert(vec![cert], key).unwrap();
-        old_server.alpn_protocols = vec![ALPN.to_vec()];
-        let old_server = Arc::new(old_server);
+        let old_server = legacy_server_config();
         let (c, s) = handshake(Arc::new(new_client()), old_server.clone());
         assert_eq!(group(&c, &s), NamedGroup::X25519);
 

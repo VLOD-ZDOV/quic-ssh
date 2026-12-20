@@ -14,9 +14,9 @@ pub enum ControlMaster {
     /// Use a master if there is one, never become one (the default).
     #[default]
     No,
-    /// Become the master (`-M`, `yes`, `ask`).
+    /// Become the master (`-M`, `yes`).
     Yes,
-    /// Use a master if there is one, otherwise become it (`auto`, `autoask`).
+    /// Use a master if there is one, otherwise become it (`auto`).
     Auto,
 }
 
@@ -49,8 +49,8 @@ impl Sharing {
 
 pub fn parse_master(v: &str) -> Option<ControlMaster> {
     match v.to_ascii_lowercase().as_str() {
-        "yes" | "ask" | "true" => Some(ControlMaster::Yes),
-        "auto" | "autoask" => Some(ControlMaster::Auto),
+        "yes" | "true" => Some(ControlMaster::Yes),
+        "auto" => Some(ControlMaster::Auto),
         "no" | "false" => Some(ControlMaster::No),
         _ => None,
     }
@@ -78,7 +78,7 @@ fn parse_time(t: &str) -> Option<Duration> {
             num.push(c);
             continue;
         }
-        let unit = match c {
+        let unit = match c.to_ascii_lowercase() {
             's' => 1,
             'm' => 60,
             'h' => 3600,
@@ -112,9 +112,18 @@ pub fn default_dir(home: &Path) -> PathBuf {
 /// own config and `-o`/`-S`: one from ssh's config names ssh's sockets,
 /// which speak another protocol.
 pub fn sharing([master, path, persist]: [Option<&str>; 3], home: &Path, host: &str, port: u16, user: &str, local_user: &str) -> anyhow::Result<Sharing> {
+    sharing_with([master, path, persist], &super::config::PathTokens {
+        home, host, alias: host, port, user, local: local_user, key_alias: None, jump: None,
+    })
+}
+
+pub(super) fn sharing_with([master, path, persist]: [Option<&str>; 3], tokens: &super::config::PathTokens<'_>) -> anyhow::Result<Sharing> {
     // As ssh: a bad value is an error, not sharing quietly off.
+    if master.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "ask" | "autoask")) {
+        anyhow::bail!("ControlMaster ask/autoask requires confirmation which qsh cannot provide; use OpenSSH");
+    }
     let master = match master {
-        Some(v) => parse_master(v).with_context(|| format!("bad ControlMaster {v:?} (yes, no, ask, auto, autoask)"))?,
+        Some(v) => parse_master(v).with_context(|| format!("bad ControlMaster {v:?} (yes, no, auto)"))?,
         None => ControlMaster::default(),
     };
     let persist = match persist {
@@ -125,29 +134,10 @@ pub fn sharing([master, path, persist]: [Option<&str>; 3], home: &Path, host: &s
         Some(p) if p.eq_ignore_ascii_case("none") => None,
         Some(p) => Some(p.to_string()),
         // Like ssh, sharing needs a ControlPath; qsh has a default for masters.
-        None if master != ControlMaster::No => Some(format!("{}/%C", default_dir(home).display())),
+        None if master != ControlMaster::No => Some("~/.config/qsh/ctl/%C".into()),
         None => None,
     };
-    let path = pattern.map(|p| {
-        // %C and %p here; the rest (%d %h %r %u, ~) as for other paths.
-        let mut s = String::new();
-        let mut chars = p.chars();
-        while let Some(c) = chars.next() {
-            match (c, c == '%') {
-                (_, true) => match chars.next() {
-                    Some('C') => s.push_str(&connection_hash(host, port, user)),
-                    Some('p') => s.push_str(&port.to_string()),
-                    Some(o) => {
-                        s.push('%');
-                        s.push(o);
-                    }
-                    None => s.push('%'),
-                },
-                (c, false) => s.push(c),
-            }
-        }
-        super::config::expand_path(&s, home, host, user, local_user)
-    });
+    let path = pattern.map(|p| tokens.expand(&p)).transpose()?;
     Ok(Sharing { master, path, persist })
 }
 
@@ -165,8 +155,8 @@ mod tests {
         assert_eq!(parse_persist("no"), Some(Persist::No));
         assert_eq!(parse_persist("5x"), None);
         assert_eq!(parse_persist(""), None);
-        assert_eq!(parse_master("autoask"), Some(ControlMaster::Auto));
-        assert_eq!(parse_master("ASK"), Some(ControlMaster::Yes));
+        assert_eq!(parse_master("autoask"), None);
+        assert_eq!(parse_master("ASK"), None);
         assert_eq!(parse_master("false"), Some(ControlMaster::No));
         assert_eq!(parse_master("sometimes"), None);
 

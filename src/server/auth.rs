@@ -68,7 +68,7 @@ pub fn authorized_principals(cfg: &ServerConfig, user: &User) -> Option<Vec<auth
 /// CA keys from `trusted_user_ca_keys`, trusted to sign certificates for any user.
 pub fn trusted_cas(cfg: &ServerConfig) -> Vec<KeyData> {
     let Some(path) = &cfg.trusted_user_ca_keys else { return Vec::new() };
-    match std::fs::read_to_string(path) {
+    match crate::platform::trusted_text(path) {
         Ok(text) => text
             .lines()
             .map(str::trim)

@@ -156,6 +156,8 @@ async fn try_attach(path: &Path) -> Result<Conn> {
     let transport = match transport.as_str() {
         "quic" => "quic, shared",
         "tcp" => "tcp, shared",
+        "HTTP/2" => "HTTP/2, shared",
+        "HTTP/3" => "HTTP/3, shared",
         _ => "shared",
     };
     debug!("sharing the connection of qsh process {pid} to {remote} ({transport})");
@@ -563,6 +565,8 @@ async fn serve_client(mut sock: UnixStream, conn: &Arc<Conn>, shared: Shared<'_>
             let transport = match conn.transport_name() {
                 "quic" => "quic",
                 "tcp" => "tcp",
+                "HTTP/2" => "HTTP/2",
+                "HTTP/3" => "HTTP/3",
                 _ => "other",
             };
             let info = MuxReply::Info {

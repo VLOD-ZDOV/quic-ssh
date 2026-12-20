@@ -141,6 +141,7 @@ async fn host(r: &mut Report, dest: &str, port: Option<u16>, opts: &ConnectOptio
     match &target.proxy_jump {
         // Only reachable through the jump hosts: the login step follows them.
         Some(jumps) => r.line(Level::Note, "route", format!("through {jumps} (checked by the login below)")),
+        None if target.https_path.is_some() => r.line(Level::Note, "route", "HTTPS tunnel (checked by the login below)"),
         None => match reachability(r, &target).await {
             Some(f) => fingerprint = Some(f),
             None => return Ok(()),

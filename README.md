@@ -8,6 +8,8 @@
 
 `qsh` is an `ssh` replacement that runs over **QUIC (UDP)**. If UDP is blocked, it falls back to **TLS over TCP** on its own: when QUIC has not answered within 0.7 s, TCP is tried too, and the first to connect is used. The server, `qshd`, listens on the same port (**4422** by default) over both UDP and TCP.
 
+[Native HTTPS through Caddy or Nginx](docs/https.md) is available in [v2.3.0](https://github.com/VLOD-ZDOV/quic-ssh/releases/tag/v2.3.0). After configuring the proxy and qshd, run `qsh -l alice https://site.com/qshdpath`. The client tries HTTP/3 on UDP/443 first, then HTTP/2 on TCP/443. Enabling `http_path` replaces direct listeners. Review IP rules because qshd sees the local proxy address.
+
 Why QUIC:
 
 - **Faster connections:** on a 50 ms RTT link, running a command is 3.4× faster than with ssh (see [benchmarks](#benchmarks)).
@@ -290,6 +292,8 @@ A secret that does not look like one, such as a plain word with no such keyword 
 </details>
 
 ### Connection sharing (`ControlMaster`)
+
+The built-in client rejects `ask`, `autoask` and `-MM` because it cannot yet ask for confirmation on each connection.
 
 Like ssh, qsh can keep one connection and run later sessions, commands and copies to the same host through it, without a new handshake and login:
 
@@ -633,7 +637,9 @@ per_source_penalties = true     # drop addresses that keep failing; or "authfail
 
 Remote forwards (`-R`) listen where `gateway_ports` allows, and users other than root cannot listen on ports below 1024. `allow_tcp_forwarding = false` turns off `-L`, `-R`, `-D` and `-W`.
 
-**Checking and reloading.** `qshd -t` checks the config and the host key; `qshd -T` prints the settings in effect, and `qshd -T -C user=alice,addr=192.0.2.7` those for one login (with `[[match]]` applied, and whether the user may log in at all; `addr=` is required when a `[[match]]` or a `user@host` entry tests the address). Both say which file they read: without root that is the user-mode config, not `/etc/qsh/config.toml`. They also list each `[[match]]` block that changes who may log in or how, e.g. `[[match]] #2 (user = backup) changes password_authentication: false -> true`; qshd logs the same lines at startup and after a reload, so a setting that ended up inside a block by mistake shows. A setting name inside `[set_env]` or `[subsystems]` (written below the table header) is an error. On SIGHUP (`systemctl reload qshd`) qshd reads its config again: new logins use the new settings, running sessions keep theirs. A broken or missing config is reported and the old one kept; a `-c` file that does not exist is an error too. Changes to `listen`, `tcp`, the host key, `host_certificate`, the connection limits, `per_source_penalties`, `per_source_penalty_exempt_list`, `session_scope`, `session_timeout` and `client_alive_*` take effect after a restart.
+**Unix file permissions.** Check `qshd.toml`, `trusted_user_ca_keys`, `revoked_keys` and the personal `known_hosts` before upgrading. Each must be a regular file owned by root or the effective user reading it. Remove group and other write permissions and avoid a symbolic link as the final path component. Use `0600` for personal `known_hosts`.
+
+**Checking and reloading.** `qshd -t` checks the config, host key and configured CA and revocation files, including overrides in `[[match]]`. The command `qshd -T` prints the settings in effect, and `qshd -T -C user=alice,addr=192.0.2.7` those for one login (with `[[match]]` applied, and whether the user may log in at all; `addr=` is required when a `[[match]]` or a `user@host` entry tests the address). Both say which file they read: without root that is the user-mode config, not `/etc/qsh/config.toml`. They also list each `[[match]]` block that changes who may log in or how, e.g. `[[match]] #2 (user = backup) changes password_authentication: false -> true`; qshd logs the same lines at startup and after a reload, so a setting that ended up inside a block by mistake shows. A setting name inside `[set_env]` or `[subsystems]` (written below the table header) is an error. On SIGHUP (`systemctl reload qshd`) qshd reads its config again: new logins use the new settings, running sessions keep theirs. A broken or missing config is reported and the old one kept; a `-c` file that does not exist is an error too. Changes to `listen`, `tcp`, the host key, `host_certificate`, the connection limits, `per_source_penalties`, `per_source_penalty_exempt_list`, `session_scope`, `session_timeout` and `client_alive_*` take effect after a restart.
 
 **Penalties.** As in sshd 9.8 and newer, an address whose connections fail to log in collects penalty time (5 s per failed login, 1 s for a connection that never tries, 10 s for running out of `login_grace_time`); once it has 15 s, its new connections are dropped until the time runs out (at most 10 minutes). IPv6 addresses count per /64. Unknown users and refused pairings count like failed logins, so penalties do not tell which accounts exist.
 

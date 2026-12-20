@@ -74,6 +74,9 @@ pub struct SshArgs {
     /// Why qsh cannot make this connection itself (an option it cannot
     /// carry out or does not know): with `--full`, ssh's job; else an error.
     pub refused: Option<String>,
+    /// Invalid combinations must stop before resolving a host or saving a profile.
+    pub invalid: Option<String>,
+    pub control_path: Option<String>,
 }
 
 fn take_value(rest: &str, it: &mut impl Iterator<Item = String>, opt: char) -> Result<String, String> {
@@ -88,12 +91,16 @@ fn option_line(o: &str) -> Result<String, String> {
     let o = o.trim();
     let split = o.find(|c: char| c == '=' || c.is_whitespace()).ok_or_else(|| format!("bad -o option {o:?}"))?;
     let (k, v) = o.split_at(split);
-    let v = v.trim_start_matches(|c: char| c == '=' || c.is_whitespace());
+    let v = v.trim_start();
+    let v = v.strip_prefix('=').unwrap_or(v).trim_start();
+    if v.starts_with('=') {
+        return Err(format!("bad -o option {o:?}"));
+    }
     Ok(format!("{k} {v}"))
 }
 
 /// `-o` keywords only qsh knows (ssh stops at them).
-const QSH_ONLY_OPTIONS: [&str; 5] = ["LoopbackFallback", "PersistSession", "PredictiveEcho", "RequirePostQuantum", "RestoreSession"];
+const QSH_ONLY_OPTIONS: [&str; 7] = ["HTTPSPath", "HTTPSCAFile", "LoopbackFallback", "PersistSession", "PredictiveEcho", "RequirePostQuantum", "RestoreSession"];
 
 /// Keywords the config parser carries out (lowercase).
 const APPLIED_OPTIONS: &[&str] = &[
@@ -104,7 +111,7 @@ const APPLIED_OPTIONS: &[&str] = &[
     "forwardx11timeout", "forwardx11trusted", "globalknownhostsfile", "hashknownhosts", "host", "hostkeyalias", "hostname",
     "identitiesonly", "identityagent", "identityfile", "include", "knownhostscommand", "localcommand", "localforward",
     "loglevel", "loopbackfallback", "match", "numberofpasswordprompts", "obscurekeystroketiming", "passwordauthentication", "permitlocalcommand",
-    "persistsession", "port", "restoresession", "predictiveecho", "proxycommand", "proxyjump", "remotecommand", "remoteforward", "requesttty", "requirepostquantum",
+    "persistsession", "port", "restoresession", "predictiveecho", "proxycommand", "proxyjump", "remotecommand", "remoteforward", "requesttty", "requirepostquantum", "httpspath", "httpscafile",
     "sendenv", "serveralivecountmax", "serveraliveinterval", "sessiontype", "setenv", "stdinnull", "stricthostkeychecking",
     "tag", "tunnel", "tunneldevice", "user", "userknownhostsfile", "xauthlocation",
 ];
@@ -185,8 +192,11 @@ impl SshArgs {
             'n' => self.stdin_null = true,
             'q' => self.quiet = true,
             's' => self.subsystem = true,
-            'T' => self.no_tty = true,
-            't' => self.tty = self.tty.saturating_add(1),
+            'T' => (self.no_tty, self.tty) = (true, 0),
+            't' => {
+                self.no_tty = false;
+                self.tty = if self.tty == 1 { 2 } else { 1 };
+            }
             'V' => self.print_version = true,
             'v' => self.verbose = self.verbose.saturating_add(1),
             // X11 forwarding: untrusted (-X), trusted (-Y), off (-x).
@@ -196,7 +206,10 @@ impl SshArgs {
             // Protocol/compression/GSSAPI/syslog/multiplexing switches: nothing to do.
             // Like `ControlMaster yes` (`-MM` asks in ssh; qsh does not ask).
             'M' => {
-                self.options.push("ControlMaster yes".into());
+                if self.options.iter().any(|o| o.eq_ignore_ascii_case("ControlMaster yes")) {
+                    self.invalid = Some("-MM needs connection confirmation, which qsh does not support".into());
+                }
+                self.options.insert(0, "ControlMaster yes".into());
                 // ssh would use its own sockets and protocol: not passed on.
                 return Ok(());
             }
@@ -223,18 +236,41 @@ impl SshArgs {
         match c {
             'p' => {
                 let p = v.parse().map_err(|_| format!("bad port {v:?}"))?;
-                self.port = Some(p);
+                if p == 0 {
+                    self.invalid = Some("port must be in 1..65535".into());
+                }
+                self.port.get_or_insert(p);
             }
             'l' if !crate::proto::valid_user_name(&v) => return Err(format!("invalid user name {v:?}")),
-            'l' => self.login = Some(v),
+            'l' => { self.login.get_or_insert(v); }
             'i' => self.identities.push(crate::platform::local_path(&v)),
             'L' => self.local_forwards.push(v),
             'R' => self.remote_forwards.push(v),
             'D' => self.dynamic_forwards.push(v),
-            'o' => self.options.push(option_line(&v)?),
+            'o' => {
+                let line = option_line(&v)?;
+                let (key, value) = line.split_once(' ').unwrap();
+                match key.to_ascii_lowercase().as_str() {
+                    "host" | "match" | "include" => self.invalid = Some(format!("{key} cannot be used with -o")),
+                    "port" if self.port.is_none() => self.port = value.parse().ok(),
+                    "user" if self.login.is_none() && crate::proto::valid_user_name(value) => self.login = Some(value.into()),
+                    "requesttty" if self.tty == 0 && !self.no_tty && value.eq_ignore_ascii_case("yes") => self.tty = 1,
+                    _ => {}
+                }
+                self.options.push(line);
+            }
             'F' => self.config_file = Some(crate::platform::local_path(&v)),
-            'J' => self.jump = Some(v),
-            'W' => self.stdio_forward = Some(v),
+            'J' => {
+                if self.jump.is_some() || self.options.iter().any(|o| matches!(option_keyword(o).to_ascii_lowercase().as_str(), "proxyjump" | "proxycommand")) {
+                    self.invalid = Some("cannot specify -J more than once or after ProxyCommand".into());
+                }
+                self.jump = Some(v);
+            }
+            'W' => {
+                if self.stdio_forward.replace(v).is_some() {
+                    self.invalid = Some("stdio forward already specified".into());
+                }
+            }
             'e' => {
                 super::parse_escape(Some(&v)).map_err(|e| e.to_string())?;
                 self.escape_char = Some(v);
@@ -243,7 +279,7 @@ impl SshArgs {
                 "check" | "exit" | "stop" | "forward" | "cancel" => self.control_command = Some(v),
                 _ => return Err(format!("unsupported -O command {v:?} (check, exit, stop, forward, cancel)")),
             },
-            'S' => self.options.push(format!("ControlPath {v}")),
+            'S' => self.control_path = Some(v),
             'b' => self.options.push(format!("BindAddress {v}")),
             'P' => self.options.push(format!("Tag {v}")),
             'B' => self.options.push(format!("BindInterface {v}")),
@@ -343,14 +379,12 @@ impl SshArgs {
     /// `-o IgnoreUnknown` names it. Only qsh's verdict: ssh, with `--full`,
     /// may know a keyword of a newer OpenSSH.
     fn check_options(&mut self) {
-        let ignore_unknown: Vec<String> = self
-            .options
-            .iter()
-            .filter(|o| option_keyword(o).eq_ignore_ascii_case("ignoreunknown"))
-            .flat_map(|o| o.split_whitespace().skip(1).flat_map(|v| v.split(',')).map(str::to_ascii_lowercase).collect::<Vec<_>>())
-            .collect();
+        let mut ignore_unknown = None;
         for o in &self.options {
             let key = option_keyword(o).to_ascii_lowercase();
+            if key == "ignoreunknown" && ignore_unknown.is_none() {
+                ignore_unknown = Some(o.split_whitespace().skip(1).flat_map(|v| v.split(',')).map(str::to_ascii_lowercase).collect::<Vec<_>>());
+            }
             match keyword_kind(&key) {
                 Keyword::Applied => {}
                 Keyword::Quiet => self.ignored.push(format!("-o {o}")),
@@ -358,7 +392,7 @@ impl SshArgs {
                     self.refused.get_or_insert_with(|| format!("-o {}: not supported by qsh (use ssh for this)", option_keyword(o)));
                 }
                 Keyword::Unapplied => self.unapplied.push(format!("-o {o}")),
-                Keyword::Unknown if crate::pattern::name_matches(&ignore_unknown, &key) => self.ignored.push(format!("-o {o}")),
+                Keyword::Unknown if crate::pattern::name_matches(ignore_unknown.as_deref().unwrap_or_default(), &key) => self.ignored.push(format!("-o {o}")),
                 Keyword::Unknown => {
                     self.refused.get_or_insert_with(|| format!("bad configuration option: {}", option_keyword(o)));
                 }
@@ -398,6 +432,9 @@ usage: qsh [-46AaCfGgMNnqsTtVvx] [-D [bind:]port] [-e escape_char] [-F configfil
            [-R [bind:]port:host:hostport] [-S ctl_path] [-W host:port]
            [--full] [--transport auto|quic|tcp] [--accept-new-host]
            [--save NAME [--force]] [user@]host[:port] [command [argument ...]]
+
+       qsh [-l login] https://host[:port]/path [command [argument ...]]
+           HTTPS tunnel via HTTP/3 (quic) or HTTP/2 (tcp), default port 443
 
        qsh cp [-r] SRC DST        copy files, one side is [user@]host:path
        qsh pair [user@]host       pair with a server using a code from `qshd pair`
@@ -455,6 +492,25 @@ mod tests {
     }
 
     #[test]
+    fn first_values_and_repeated_switches() {
+        let a = p("-oUser=one -l two -oPort=2201 -p 2202 three@host");
+        assert_eq!(a.login.as_deref(), Some("one"));
+        assert_eq!(a.port, Some(2201));
+        assert_eq!(p("-Tt host").tty, 1);
+        assert_eq!(p("-ttt host").tty, 1);
+        assert_eq!(p("-oRequestTTY=yes -t host").tty, 2);
+        for args in ["-MM host", "-p0 host", "-J a -J b host", "-W a:1 -W b:2 host", "-oHost=x host"] {
+            assert!(p(args).invalid.is_some(), "{args}");
+        }
+        assert!(p("-oTypo=yes -oIgnoreUnknown=Typo host").refused.is_some());
+        for args in ["-e ^9 host", "-oPort==42 host"] {
+            assert!(SshArgs::parse(args.split_whitespace().map(String::from)).is_err());
+        }
+        let a = SshArgs::parse(["-S", "one", "-S", "path two", "h"].map(String::from)).unwrap();
+        assert_eq!(a.control_path.as_deref(), Some("path two"));
+    }
+
+    #[test]
     fn options_after_host_and_double_dash() {
         let a = p("host -v -p 2222 ls -la");
         assert_eq!((a.verbose, a.port), (1, Some(2222)));
@@ -498,7 +554,8 @@ mod tests {
     #[test]
     fn connection_sharing_options() {
         let a = p("-M -S /tmp/s -O check host");
-        assert_eq!(a.options, vec!["ControlMaster yes", "ControlPath /tmp/s"]);
+        assert_eq!(a.options, vec!["ControlMaster yes"]);
+        assert_eq!(a.control_path.as_deref(), Some("/tmp/s"));
         assert_eq!(a.control_command.as_deref(), Some("check"));
         assert!(a.passthrough.is_empty(), "ssh must not get qsh's sockets: {:?}", a.passthrough);
     }

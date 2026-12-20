@@ -160,6 +160,8 @@ pub struct HostConfig {
     pub restore_session: Option<bool>,
     /// qsh's `RequirePostQuantum`: only servers with the post-quantum key exchange.
     pub require_post_quantum: Option<bool>,
+    pub https_path: Option<String>,
+    pub https_ca_file: Option<String>,
     /// qsh's `LoopbackFallback`: a `-R` target refused on 127.0.0.1 tries ::1, and back.
     pub loopback_fallback: Option<bool>,
     /// `ServerAliveInterval` (seconds; 0 = off).
@@ -232,6 +234,7 @@ fn choices(keyword: &str) -> Option<&'static [&'static str]> {
         "stdinnull" | "forkafterauthentication" | "exitonforwardfailure" | "permitlocalcommand" | "batchmode" | "hashknownhosts"
         | "enableescapecommandline" | "passwordauthentication" | "forwardx11" | "forwardx11trusted" | "clearallforwardings"
         | "identitiesonly" | "persistsession" | "restoresession" | "requirepostquantum" | "loopbackfallback" | "canonicalizefallbacklocal" => YES_NO,
+        "sessiontype" => &["default", "none", "subsystem"],
         "compression" => &["yes", "no", "auto"],
         "stricthostkeychecking" => &["yes", "no", "ask", "accept-new"],
         "requesttty" => &["yes", "no", "force", "auto"],
@@ -253,17 +256,17 @@ fn normalized(allowed: &[&str], v: &str) -> String {
     }
 }
 
-use crate::pattern::{host_matches, name_matches, wildcard};
+use crate::pattern::{host_matches, name_matches};
 use super::forward::Forward;
 
 /// Splits `Keyword value`, `Keyword=value` and `Keyword "quoted value"` lines.
 fn split_line(line: &str) -> Option<(String, Vec<String>)> {
-    split_line_raw(line).map(|(k, a, _)| (k, a))
+    split_line_raw(line).map(|(k, a, _, _)| (k, a))
 }
 
 /// Like [`split_line`], also returning the value as written (for commands,
 /// which ssh keeps verbatim).
-fn split_line_raw(line: &str) -> Option<(String, Vec<String>, String)> {
+fn split_line_raw(line: &str) -> Option<(String, Vec<String>, String, bool)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -276,6 +279,7 @@ fn split_line_raw(line: &str) -> Option<(String, Vec<String>, String)> {
     }
     let raw = rest.trim_end().to_string();
     let mut args = Vec::new();
+    let mut balanced = true;
     let mut chars = rest.chars().peekable();
     while chars.peek().is_some() {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
@@ -301,11 +305,12 @@ fn split_line_raw(line: &str) -> Option<(String, Vec<String>, String)> {
                 (other, _) => arg.push(other),
             }
         }
+        balanced &= quote.is_none();
         if !arg.is_empty() {
             args.push(arg);
         }
     }
-    Some((keyword, args, raw))
+    Some((keyword, args, raw, balanced))
 }
 
 /// Whether a `Host`/`Match` block applies.
@@ -346,6 +351,11 @@ struct Parser<'a> {
     /// Reading a file included from a block that only may apply: nothing in
     /// it applies for sure, but its proxies and refusals still count.
     maybe_only: bool,
+    command: String,
+    session: String,
+    cli_port: Option<u16>,
+    effective_host: Option<String>,
+    effective_user: Option<String>,
 }
 
 /// A proxy setting that is not `none`.
@@ -360,7 +370,21 @@ fn at(file: &Option<String>, n: usize) -> String {
 
 impl Parser<'_> {
     /// Evaluates `Match` criteria like OpenSSH, as far as qsh can.
-    fn match_applies(&self, args: &[String]) -> Applies {
+    fn match_host(&self) -> String {
+        self.effective_host.as_ref().or(self.out.hostname.as_ref())
+            .map_or_else(|| self.host.to_string(), |h| h.replace("%h", &self.original))
+    }
+
+    fn match_user(&self) -> String {
+        self.effective_user.as_ref().or(self.out.user.as_ref()).cloned()
+            .unwrap_or_else(|| crate::platform::local_user().unwrap_or_default())
+    }
+
+    fn match_applies(&mut self, args: &[String]) -> Applies {
+        if args.is_empty() {
+            self.out.bad_option.get_or_insert_with(|| "empty Match".into());
+            return Applies::No;
+        }
         let mut result = Applies::Yes;
         let mut words = args.iter();
         while let Some(word) = words.next() {
@@ -370,21 +394,27 @@ impl Parser<'_> {
             };
             let patterns = |arg: Option<&String>| -> Vec<String> { arg.map(|a| a.split(',').map(str::to_string).collect()).unwrap_or_default() };
             let this = match criterion.as_str() {
-                "all" => Applies::Yes,
+                "all" => {
+                    if args.len() != 1 && !(args.len() == 2 && matches!(args[0].to_ascii_lowercase().as_str(), "canonical" | "final")) {
+                        self.out.bad_option.get_or_insert_with(|| "invalid Match all combination".into());
+                        return Applies::No;
+                    }
+                    Applies::Yes
+                }
                 "host" => {
-                    let name = self.out.hostname.as_deref().map_or(self.host.to_string(), |h| h.replace("%h", self.host));
+                    let name = self.match_host();
                     if host_matches(&patterns(words.next()), &name) { Applies::Yes } else { Applies::No }
                 }
                 "originalhost" => {
                     if host_matches(&patterns(words.next()), &self.original) { Applies::Yes } else { Applies::No }
                 }
                 "localuser" => {
-                    let me = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-                    if host_matches(&patterns(words.next()), &me) { Applies::Yes } else { Applies::No }
+                    let me = crate::platform::local_user().unwrap_or_default();
+                    if name_matches(&patterns(words.next()), &me) { Applies::Yes } else { Applies::No }
                 }
                 "user" => {
                     // Like ssh: the user so far (command line, earlier `User`), else the local one.
-                    let user = self.out.user.clone().unwrap_or_else(|| crate::platform::local_user().unwrap_or_default());
+                    let user = self.match_user();
                     if crate::pattern::name_matches(&patterns(words.next()), &user) { Applies::Yes } else { Applies::No }
                 }
                 "canonical" => if self.canonical { Applies::Yes } else { Applies::No },
@@ -402,10 +432,21 @@ impl Parser<'_> {
                 },
                 "tagged" => {
                     let pats = patterns(words.next());
-                    let tag = self.out.tag.as_deref().unwrap_or("");
-                    if crate::pattern::name_matches(&pats, tag) || (tag.is_empty() && pats.iter().any(|p| p.is_empty())) { Applies::Yes } else { Applies::No }
+                    if self.out.tag.as_ref().is_some_and(|tag| name_matches(&pats, tag)) { Applies::Yes } else { Applies::No }
                 }
-                // `version`, `sessiontype`, `command` and anything newer.
+                "command" | "sessiontype" if !self.session.is_empty() => {
+                    let value = if criterion == "command" {
+                        self.out.remote_command.as_ref().unwrap_or(&self.command).as_str()
+                    } else {
+                        match self.out.session_type.as_deref() {
+                            Some("none") => "none",
+                            Some("subsystem") => "subsystem",
+                            _ if self.out.remote_command.is_some() => "exec",
+                            _ => &self.session,
+                        }
+                    };
+                    if name_matches(&patterns(words.next()), value) { Applies::Yes } else { Applies::No }
+                }
                 _ => {
                     words.next();
                     Applies::Maybe
@@ -431,7 +472,7 @@ impl Parser<'_> {
         let cap = |a: Applies| if maybe_only && a == Applies::Yes { Applies::Maybe } else { a };
         let mut active = cap(Applies::Yes);
         for (n, line) in text.lines().enumerate() {
-            let Some((keyword, args, raw)) = split_line_raw(line) else { continue };
+            let Some((keyword, args, raw, balanced)) = split_line_raw(line) else { continue };
             let first = args.first().cloned();
             let allowed = choices(&keyword);
             let first = match (allowed, first) {
@@ -440,12 +481,31 @@ impl Parser<'_> {
             };
             let n = n + 1;
             // As ssh: a number that does not parse is an error, not the default.
-            // (ssh's own files are ssh's to judge.)
-            if self.ours && active == Applies::Yes {
+            // Validate the same directives in ssh sources under --full.
+            if (self.ours || self.full) && active == Applies::Yes {
+                let raw_command = matches!(keyword.as_str(), "remotecommand" | "proxycommand" | "localcommand" | "knownhostscommand");
+                let list = matches!(keyword.as_str(), "match" | "host" | "include" | "sendenv" | "setenv" | "localforward" | "remoteforward"
+                    | "userknownhostsfile" | "globalknownhostsfile" | "canonicaldomains" | "addkeystoagent");
+                if matches!(super::cli::keyword_kind(&keyword), super::cli::Keyword::Applied) && !raw_command
+                    && (!balanced || args.is_empty() || (!list && args.len() != 1)) {
+                    self.out.bad_option.get_or_insert_with(|| format!("{}invalid arguments or quotes for {keyword}", at(&self.file, n)));
+                    continue;
+                }
                 let bad = match (keyword.as_str(), first.as_deref()) {
                     ("port", Some(v)) => !v.parse::<u16>().is_ok_and(|p| p > 0),
-                    ("connectionattempts" | "serveralivecountmax", Some(v)) => v.parse::<u32>().is_err(),
-                    ("connecttimeout" | "serveraliveinterval", Some(v)) => seconds(v).is_none(),
+                    ("connectionattempts", Some(v)) => !v.parse::<u32>().is_ok_and(|n| n > 0),
+                    ("serveralivecountmax" | "canonicalizemaxdots", Some(v)) => v.parse::<u32>().is_err(),
+                    ("numberofpasswordprompts", Some(v)) => v.parse::<u32>().is_err(),
+                    ("connecttimeout", Some(v)) if v.eq_ignore_ascii_case("none") => false,
+                    ("connecttimeout" | "serveraliveinterval" | "forwardx11timeout", Some(v)) => seconds(v).is_none(),
+                    ("loglevel", Some(v)) => !matches!(v.to_ascii_lowercase().as_str(), "quiet" | "fatal" | "error" | "info" | "verbose" | "debug" | "debug1" | "debug2" | "debug3"),
+                    ("setenv", _) => args.iter().any(|s| s.split_once('=').is_none_or(|(name, _)| name.is_empty())),
+                    ("sendenv", _) => args.iter().any(|s| s.contains('=')),
+                    ("addkeystoagent", Some(v)) => match v.to_ascii_lowercase().as_str() {
+                        "confirm" => args.len() > 2 || args.get(1).is_some_and(|s| super::control::parse_time_secs(s).is_none()),
+                        "yes" | "no" | "ask" => args.len() != 1,
+                        _ => args.len() != 1 || super::control::parse_time_secs(v).is_none(),
+                    },
                     _ => false,
                 };
                 if bad {
@@ -605,7 +665,7 @@ impl Parser<'_> {
                     }
                 }
                 "sendenv" if self.full => o.send_env.extend(args.iter().cloned()),
-                "setenv" if self.full => {
+                "setenv" if self.full && o.set_env.is_empty() => {
                     for a in &args {
                         let name = a.split('=').next().unwrap_or("");
                         if a.contains('=') && !o.set_env.iter().any(|e| e.split('=').next() == Some(name)) {
@@ -627,7 +687,7 @@ impl Parser<'_> {
                 "localcommand" if self.full && o.local_command.is_none() && !raw.is_empty() => o.local_command = Some(raw),
                 "permitlocalcommand" if self.full && o.permit_local_command.is_none() => o.permit_local_command = first.as_deref().map(yes),
                 "hostkeyalias" if o.host_key_alias.is_none() => o.host_key_alias = first,
-                "connecttimeout" if o.connect_timeout.is_none() => o.connect_timeout = first.as_deref().and_then(seconds),
+                "connecttimeout" if o.connect_timeout.is_none() => o.connect_timeout = first.as_deref().and_then(|v| if v.eq_ignore_ascii_case("none") { Some(0) } else { seconds(v) }),
                 "connectionattempts" if o.connection_attempts.is_none() => o.connection_attempts = first.and_then(|v| v.parse().ok()),
                 "batchmode" if o.batch_mode.is_none() => o.batch_mode = first.as_deref().map(yes),
                 "stricthostkeychecking" if o.strict_host_key_checking.is_none() => {
@@ -677,6 +737,8 @@ impl Parser<'_> {
                 "certificatefile" => push_new(&mut o.certificate_files, first),
                 "persistsession" if o.persist_session.is_none() => o.persist_session = first.as_deref().map(yes),
                 "restoresession" if o.restore_session.is_none() => o.restore_session = first.as_deref().map(yes),
+                "httpspath" if self.ours && o.https_path.is_none() => o.https_path = first,
+                "httpscafile" if self.ours && o.https_ca_file.is_none() => o.https_ca_file = first,
                 "requirepostquantum" if o.require_post_quantum.is_none() => o.require_post_quantum = first.as_deref().map(yes),
                 "loopbackfallback" if o.loopback_fallback.is_none() => o.loopback_fallback = first.as_deref().map(yes),
                 "serveraliveinterval" if o.server_alive_interval.is_none() => o.server_alive_interval = first.as_deref().and_then(seconds),
@@ -710,8 +772,20 @@ impl Parser<'_> {
         }
     }
 
-    fn expand_include(&self, pattern: &str) -> Vec<PathBuf> {
-        expand_include(&self.base, pattern)
+    fn expand_include(&mut self, pattern: &str) -> Vec<PathBuf> {
+        let path = PathTokens {
+            home: &dirs::home_dir().unwrap_or_default(), host: &self.match_host(), alias: &self.original,
+            user: &self.match_user(), local: &crate::platform::local_user().unwrap_or_default(),
+            port: self.cli_port.or(self.out.port).unwrap_or(if self.ours { crate::DEFAULT_PORT } else { 22 }),
+            key_alias: self.out.host_key_alias.as_deref(), jump: self.out.proxy_jump.as_deref(),
+        }.expand(pattern);
+        match path.map_err(|e| e.to_string()).and_then(|p| expand_include(&self.base, &p.to_string_lossy())) {
+            Ok(files) => files,
+            Err(e) => {
+                self.out.bad_option.get_or_insert_with(|| format!("Include: {e}"));
+                Vec::new()
+            }
+        }
     }
 
     fn new<'h>(host: &'h str, base: &Path, full: bool, ours: bool) -> Parser<'h> {
@@ -729,16 +803,22 @@ impl Parser<'_> {
             check: false,
             ignore_unknown: None,
             maybe_only: false,
+            command: String::new(),
+            session: String::new(),
+            cli_port: None,
+            effective_host: None,
+            effective_user: None,
         }
     }
 
     /// `Match exec`: runs the command (with ssh's tokens) through /bin/sh;
     /// it applies if the command succeeds.
-    fn exec_succeeds(&self, command: &str) -> bool {
-        let host = self.out.hostname.as_deref().unwrap_or(self.host);
-        let port = self.out.port.unwrap_or(if self.ours { crate::DEFAULT_PORT } else { 22 });
+    fn exec_succeeds(&mut self, command: &str) -> bool {
+        let name = self.match_host();
+        let host = name.as_str();
+        let port = self.cli_port.or(self.out.port).unwrap_or(if self.ours { crate::DEFAULT_PORT } else { 22 });
         let local = crate::platform::local_user().unwrap_or_default();
-        let user = self.out.user.clone().unwrap_or_else(|| local.clone());
+        let user = self.match_user();
         let home = dirs::home_dir().unwrap_or_default();
         let mut line = String::new();
         let mut chars = command.chars();
@@ -753,20 +833,23 @@ impl Parser<'_> {
                 Some('d') => line.push_str(&home.to_string_lossy()),
                 Some('h') => line.push_str(host),
                 Some('i') => line.push_str(&crate::platform::uid().to_string()),
+                Some('k') => line.push_str(self.out.host_key_alias.as_deref().unwrap_or(&self.original)),
                 Some('L') => line.push_str(crate::platform::hostname().split('.').next().unwrap_or("")),
                 Some('l') => line.push_str(&crate::platform::hostname()),
                 Some('n') => line.push_str(&self.original),
                 Some('p') => line.push_str(&port.to_string()),
                 Some('r') => line.push_str(&user),
                 Some('u') => line.push_str(&local),
-                // Unknown tokens make the condition fail, as in ssh.
-                _ => return false,
+                _ => {
+                    self.out.bad_option.get_or_insert_with(|| "unsupported token in Match exec".into());
+                    return false;
+                }
             }
         }
         #[cfg(unix)]
-        let status = std::process::Command::new("/bin/sh").arg("-c").arg(&line).stdin(std::process::Stdio::null()).status();
+        let status = std::process::Command::new("/bin/sh").arg("-c").arg(&line).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status();
         #[cfg(not(unix))]
-        let status = std::process::Command::new("cmd").arg("/C").arg(&line).stdin(std::process::Stdio::null()).status();
+        let status = std::process::Command::new("cmd").arg("/C").arg(&line).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status();
         status.is_ok_and(|s| s.success())
     }
 
@@ -827,48 +910,62 @@ fn local_networks_match(patterns: &[String]) -> Option<bool> {
 
 /// Reads a config file; `Err` says why it cannot be trusted: owned by
 /// someone but the user or root, or writable by others (as ssh checks them).
-/// A missing or unreadable file reads as empty; bytes that are not UTF-8
+/// An absent optional file reads as empty; bytes that are not UTF-8
 /// do not lose the rest of the file.
 fn read_config(path: &Path) -> Result<String, String> {
+    read_config_file(path, false)
+}
+
+fn read_config_file(path: &Path, required: bool) -> Result<String, String> {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return Ok(String::new()) };
+    #[cfg(unix)]
+    if path == Path::new("/dev/null") { return Ok(String::new()); }
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
     // The open file is checked, not the name: it could be swapped in between.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let me = crate::platform::uid();
-        if f.metadata().is_ok_and(|m| (m.uid() != 0 && m.uid() != me) || m.mode() & 0o022 != 0) {
+        let m = f.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        if !m.is_file() || (m.uid() != 0 && m.uid() != me) || m.mode() & 0o022 != 0 {
             return Err(format!("Bad owner or permissions on {}", path.display()));
         }
     }
     let mut bytes = Vec::new();
-    Ok(f.read_to_end(&mut bytes).map(|_| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+    f.read_to_end(&mut bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Resolves an `Include` argument (relative to the config dir, `~`, `*` in the file name).
-fn expand_include(base: &Path, pattern: &str) -> Vec<PathBuf> {
+fn expand_include(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
     let path = match pattern.strip_prefix("~/") {
         Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
         None => base.join(pattern), // join keeps absolute paths as they are
     };
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if !name.contains(['*', '?']) {
-        return vec![path];
+    if !pattern.contains(['*', '?', '[']) { return Ok(vec![path]); }
+    let pattern = if Path::new(pattern).is_absolute() || pattern.starts_with("~/") {
+        path.to_string_lossy().into_owned()
+    } else {
+        format!("{}/{}", glob::Pattern::escape(&base.to_string_lossy()), pattern)
+    };
+    let opts = glob::MatchOptions { require_literal_leading_dot: true, require_literal_separator: true, ..glob::MatchOptions::new() };
+    // Like ssh's glob(3), consecutive stars still match only one component.
+    let mut pattern = pattern;
+    while pattern.contains("**") { pattern = pattern.replace("**", "*"); }
+    let paths = glob::glob_with(&pattern, opts).map_err(|e| format!("{pattern}: {e}"))?;
+    let mut files = Vec::new();
+    for file in paths {
+        if files.len() == 10_000 {
+            return Err(format!("too many files matching {pattern}"));
+        }
+        files.push(file.map_err(|e| e.to_string())?);
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        // Like glob(3): a leading dot must be matched explicitly.
-        .filter(|e| {
-            let file = e.file_name().to_string_lossy().into_owned();
-            (!file.starts_with('.') || name.starts_with('.')) && wildcard(&name, &file)
-        })
-        .map(|e| e.path())
-        .collect();
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Concrete host names (no patterns) declared with `Host` in a config text.
@@ -885,7 +982,7 @@ fn collect_aliases(text: &str, base: &Path, depth: usize, out: &mut Vec<String>)
             }
             "include" if depth < MAX_INCLUDE_DEPTH => {
                 for pattern in &args {
-                    for file in expand_include(base, pattern) {
+                    for file in expand_include(base, pattern).unwrap_or_default() {
                         if let Ok(t) = std::fs::read(&file) {
                             collect_aliases(&String::from_utf8_lossy(&t), base, depth + 1, out);
                         }
@@ -929,7 +1026,7 @@ pub fn keystroke_interval(value: Option<&str>) -> anyhow::Result<Option<std::tim
         None | Some("yes") => Some(crate::client::keystroke::DEFAULT_INTERVAL),
         Some("no") => None,
         Some(v) => match v.strip_prefix("interval:").and_then(|ms| ms.parse::<u64>().ok()) {
-            Some(0) => None,
+            Some(0) => anyhow::bail!("keystroke interval must be positive"),
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => anyhow::bail!("bad ObscureKeystrokeTiming {v:?} (yes, no or interval:MS)"),
         },
@@ -939,40 +1036,74 @@ pub fn keystroke_interval(value: Option<&str>) -> anyhow::Result<Option<std::tim
 /// A time in seconds as ssh reads `ConnectTimeout` and `ServerAliveInterval`
 /// (`30`, `1m`); `0` is off.
 fn seconds(v: &str) -> Option<u64> {
-    if v.trim_end_matches(['s', 'S']) == "0" {
+    if v.strip_prefix('0').is_some_and(|u| matches!(u.to_ascii_lowercase().as_str(), "" | "s" | "m" | "h" | "d" | "w")) {
         return Some(0);
     }
     super::control::parse_time_secs(v).map(u64::from)
 }
 
-/// Expands `~`, `%d` (home), `%h` (host name), `%r` (remote user), `%u` (local user), `%%`.
-pub fn expand_path(s: &str, home: &Path, host: &str, remote_user: &str, local_user: &str) -> PathBuf {
-    let s = match s.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", home.display()),
-        None if s == "~" => home.display().to_string(),
-        None => s.to_string(),
-    };
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('d') => out.push_str(&home.display().to_string()),
-            Some('h') => out.push_str(host),
-            Some('r') => out.push_str(remote_user),
-            Some('u') => out.push_str(local_user),
-            Some('%') => out.push('%'),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
+/// Expand path tokens once. Substituted values are never interpreted as templates.
+pub(super) struct PathTokens<'a> {
+    pub home: &'a Path,
+    pub host: &'a str,
+    pub alias: &'a str,
+    pub user: &'a str,
+    pub local: &'a str,
+    pub port: u16,
+    pub key_alias: Option<&'a str>,
+    pub jump: Option<&'a str>,
+}
+
+impl PathTokens<'_> {
+    pub fn expand(&self, text: &str) -> anyhow::Result<PathBuf> {
+        let mut out = String::new();
+        let text = if text == "~" || text.starts_with("~/") {
+            out.push_str(&self.home.to_string_lossy());
+            &text[1..]
+        } else { text };
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '$' && chars.next_if_eq(&'{').is_some() {
+                let mut var = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) => var.push(c),
+                        None => anyhow::bail!("unclosed environment variable in path"),
+                    }
+                }
+                if var.is_empty() || !var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    anyhow::bail!("invalid environment variable in path");
+                }
+                out.push_str(&std::env::var(&var).map_err(|_| anyhow::anyhow!("missing environment variable {var}"))?);
+            } else if c == '%' {
+                match chars.next() {
+                    Some('d') => out.push_str(&self.home.to_string_lossy()),
+                    Some('h') => out.push_str(self.host),
+                    Some('n') => out.push_str(self.alias),
+                    Some('p') => out.push_str(&self.port.to_string()),
+                    Some('r') => out.push_str(self.user),
+                    Some('u') => out.push_str(self.local),
+                    Some('i') => out.push_str(&crate::platform::uid().to_string()),
+                    Some('k') => out.push_str(self.key_alias.unwrap_or(self.alias)),
+                    Some('j') => out.push_str(self.jump.unwrap_or_default()),
+                    Some('C') => out.push_str(&super::control::connection_hash(self.host, self.port, self.user)),
+                    Some('L') => out.push_str(crate::platform::hostname().split('.').next().unwrap_or("")),
+                    Some('l') => out.push_str(&crate::platform::hostname()),
+                    Some('%') => out.push('%'),
+                    _ => anyhow::bail!("invalid percent token in path {text:?}"),
+                }
+            } else {
+                out.push(c);
             }
-            None => out.push('%'),
         }
+        Ok(out.into())
     }
-    PathBuf::from(out)
+}
+
+pub fn expand_path(s: &str, home: &Path, host: &str, remote_user: &str, local_user: &str) -> PathBuf {
+    PathTokens { home, host, alias: host, user: remote_user, local: local_user, port: crate::DEFAULT_PORT, key_alias: None, jump: None }
+        .expand(s).unwrap_or_else(|_| s.into())
 }
 
 /// Where settings come from besides the default files.
@@ -984,6 +1115,11 @@ pub struct Sources {
     pub overrides: Vec<String>,
     /// `-F`: use this file instead of `~/.ssh/config`.
     pub ssh_config: Option<PathBuf>,
+    pub port: Option<u16>,
+    pub command: String,
+    pub session: String,
+    pub stdio: bool,
+    pub control_path: Option<String>,
     /// The user from the command line (`-l`, `user@host`): ahead of any
     /// `User`, and what `Match user` and `%r` see.
     pub user: Option<String>,
@@ -995,16 +1131,19 @@ pub struct Sources {
 /// and once more at the end if a `Match final` asks for it.
 pub fn lookup(home: &Path, host: &str, sources: &Sources) -> HostConfig {
     let seed = HostConfig { user: sources.user.clone(), ..Default::default() };
-    let first_pass = lookup_pass(home, host, host, sources, (false, false), [seed.clone(), seed.clone(), seed]);
+    let ours = HostConfig { control_path: sources.control_path.clone(), ..seed.clone() };
+    let first_pass = lookup_pass(home, host, host, sources, (false, false), [ours, seed.clone(), seed]);
     let first = merge(first_pass.clone());
     let mode = first.canonicalize_hostname.clone().unwrap_or_default();
     let direct = first.proxy_jump.is_none() && first.proxy_command.is_none() && !first.needs_proxy;
     let mut canonical = None;
-    if mode == "always" || (mode == "yes" && direct) {
-        let name = first.hostname.clone().unwrap_or_else(|| host.to_string());
+    let canonical_pass = mode == "always" || (mode == "yes" && direct);
+    let name = first.hostname.as_deref().unwrap_or(host).replace("%h", host);
+    if canonical_pass {
         let domains = first.canonical_domains.clone().unwrap_or_default();
         canonical = canonicalize(&name, &domains, first.canonicalize_max_dots.unwrap_or(1));
-        if canonical.is_none() && first.canonicalize_fallback_local == Some(false) && !domains.is_empty() {
+        if canonical.is_none() && name.parse::<std::net::IpAddr>().is_err()
+            && name.matches('.').count() <= first.canonicalize_max_dots.unwrap_or(1) && first.canonicalize_fallback_local == Some(false) && !domains.is_empty() {
             let mut failed = first;
             failed.canonicalize_failed = Some(format!("could not canonicalize {name:?} with CanonicalDomains {}", domains.join(" ")));
             return failed;
@@ -1020,7 +1159,7 @@ pub fn lookup(home: &Path, host: &str, sources: &Sources) -> HostConfig {
             }
             merge(lookup_pass(home, name, host, sources, (true, true), parts))
         }
-        None if first.wants_final => merge(lookup_pass(home, host, host, sources, (false, true), parts)),
+        None if first.wants_final || canonical_pass => merge(lookup_pass(home, &name, host, sources, (canonical_pass, true), parts)),
         None => first,
     }
 }
@@ -1058,13 +1197,21 @@ fn lookup_pass(
     let ssh_file = sources.ssh_config.clone().unwrap_or_else(|| home.join(".ssh").join("config"));
     // A file others could change is not read at all (as by ssh): its
     // `Match exec` would run before the connection is refused.
-    let [qsh_config, ui_hosts, ssh_config] = [qsh_dir.join("config"), qsh_dir.join(UI_HOSTS), ssh_file.clone()].map(|f| read_config(&f));
+    let [qsh_config, ui_hosts] = [qsh_dir.join("config"), qsh_dir.join(UI_HOSTS)].map(|f| read_config(&f));
+    let ssh_config = match sources.ssh_config.as_deref() {
+        Some(p) if p == Path::new("none") => Ok(String::new()),
+        Some(p) => read_config_file(p, true),
+        None => read_config(&ssh_file),
+    };
     let bad_file = [&qsh_config, &ui_hosts, &ssh_config].into_iter().find_map(|r| r.clone().err());
     let read = |r: Result<String, String>| r.unwrap_or_default();
     // Relative Includes in the user's file are in ~/.ssh, even with -F (as in ssh).
     let ssh_dir = home.join(".ssh");
     let parser = |full, ours, seed| {
         let mut p = Parser::new(host, &qsh_dir, full, ours);
+        p.command.clone_from(&sources.command);
+        p.session.clone_from(&sources.session);
+        p.cli_port = sources.port;
         (p.original, p.canonical, p.final_pass, p.out) = (original.to_string(), canonical, final_pass, seed);
         p
     };
@@ -1100,6 +1247,9 @@ fn lookup_pass(
     if ssh.out.tag.is_none() {
         ssh.out.tag = ours.tag.clone();
     }
+    ssh.effective_host.clone_from(&ours.hostname);
+    ssh.effective_user.clone_from(&ours.user);
+    ssh.cli_port = sources.port.or(ours.port);
     ssh.feed_file(&ssh_text, &ssh_dir, Some(&ssh_file));
     if sources.ssh_config.is_none() {
         ssh.feed_system(Path::new(SYSTEM_SSH_CONFIG));
@@ -1107,16 +1257,9 @@ fn lookup_pass(
     [ours, ssh.finish(), ui]
 }
 
-/// `SetEnv`s of `high`, then those of `low` for other variables.
+/// The first SetEnv directive wins as a whole.
 fn merge_set_env(high: &[String], low: &[String]) -> Vec<String> {
-    let mut set_env = high.to_vec();
-    for e in low {
-        let name = e.split('=').next();
-        if !set_env.iter().any(|o| o.split('=').next() == name) {
-            set_env.push(e.clone());
-        }
-    }
-    set_env
+    if high.is_empty() { low.to_vec() } else { high.to_vec() }
 }
 
 /// One host's settings from qsh's part, ssh's part and `qsh ui`'s part of
@@ -1137,8 +1280,18 @@ fn ssh_options(c: &HostConfig, over: &HostConfig, wins: bool) -> Vec<String> {
     if let (Some(u), None) = (&c.user, &over.user) {
         for_ssh.push(format!("User={u}"));
     }
+    // ssh handles its own RemoteCommand. Forward a qsh-specific override
+    // as an option, never as part of the user's remote argv.
+    if wins || (over.remote_command.is_none() && !over.none_set.iter().any(|k| k == "remotecommand")) {
+        if let Some(cmd) = &c.remote_command {
+            for_ssh.push(format!("RemoteCommand={cmd}"));
+        } else if c.none_set.iter().any(|k| k == "remotecommand") {
+            for_ssh.push("RemoteCommand=none".into());
+        }
+    }
     for f in &c.identity_files {
-        for_ssh.push(format!("IdentityFile={f}"));
+        let escaped = f.replace('\\', "\\\\").replace('"', "\\\"");
+        for_ssh.push(format!("IdentityFile=\"{escaped}\""));
     }
     // Forwards and the like from qsh's own files (`qsh ui` writes them) are
     // wanted when ssh takes over too.
@@ -1239,6 +1392,8 @@ fn merge_ssh(ours: HostConfig, ssh: HostConfig) -> HostConfig {
         persist_session: ours.persist_session.or(ssh.persist_session),
         restore_session: ours.restore_session,
         require_post_quantum: ours.require_post_quantum,
+        https_path: ours.https_path,
+        https_ca_file: ours.https_ca_file,
         loopback_fallback: ours.loopback_fallback,
         server_alive_interval: ours.server_alive_interval.or(ssh.server_alive_interval),
         server_alive_count_max: ours.server_alive_count_max.or(ssh.server_alive_count_max),
@@ -1252,7 +1407,7 @@ fn merge_ssh(ours: HostConfig, ssh: HostConfig) -> HostConfig {
         proxy_command: ours.proxy_command,
         send_env: ours.send_env.into_iter().chain(ssh.send_env).collect(),
         set_env,
-        remote_command: ours.remote_command.or(ssh.remote_command),
+        remote_command: if ours.none_set.iter().any(|k| k == "remotecommand") { ours.remote_command } else { ours.remote_command.or(ssh.remote_command) },
         session_type: ours.session_type.or(ssh.session_type),
         stdin_null: ours.stdin_null.or(ssh.stdin_null),
         fork_after_authentication: ours.fork_after_authentication.or(ssh.fork_after_authentication),
@@ -1281,7 +1436,7 @@ fn under(mut high: HostConfig, low: HostConfig) -> HostConfig {
         add_keys_to_agent, forward_x11, forward_x11_trusted, forward_x11_timeout, xauth_location, tunnel, tunnel_device,
         escape_commandline, password_authentication, password_prompts, wants_final, canonicalize_failed: _, bad_file,
         clear_all_forwardings, escape_char, address_family, log_level, forward_agent, forward_agent_socket, obscure_keystrokes,
-        identities_only, identity_agent, certificate_files, persist_session, restore_session, require_post_quantum, loopback_fallback, server_alive_interval,
+        identities_only, identity_agent, certificate_files, persist_session, restore_session, require_post_quantum, https_path, https_ca_file, loopback_fallback, server_alive_interval,
         server_alive_count_max, control_master, control_path, control_persist, predictive_echo, compression, bind_address,
         bind_interface, proxy_command, send_env, set_env, remote_command, session_type, stdin_null, fork_after_authentication,
         exit_on_forward_failure, local_command, permit_local_command, host_key_alias, connect_timeout, connection_attempts,
@@ -1293,13 +1448,16 @@ fn under(mut high: HostConfig, low: HostConfig) -> HostConfig {
     macro_rules! append {
         ($($f:ident)*) => { $(high.$f.extend($f);)* };
     }
+    if !high.none_set.iter().any(|k| k == "remotecommand") {
+        high.remote_command = high.remote_command.take().or(remote_command);
+    }
     fill!(hostname user port ssh_port request_tty batch_mode refused refuse_connection bad_option strict_host_key_checking
         global_known_hosts_files hash_known_hosts known_hosts_command tag canonicalize_hostname canonical_domains
         canonicalize_max_dots canonicalize_fallback_local add_keys_to_agent forward_x11 forward_x11_trusted forward_x11_timeout
         xauth_location tunnel tunnel_device escape_commandline password_authentication password_prompts bad_file
         clear_all_forwardings escape_char address_family log_level obscure_keystrokes identities_only identity_agent
-        persist_session restore_session require_post_quantum loopback_fallback server_alive_interval server_alive_count_max control_master control_path
-        control_persist predictive_echo compression bind_address bind_interface remote_command session_type stdin_null
+        persist_session restore_session require_post_quantum https_path https_ca_file loopback_fallback server_alive_interval server_alive_count_max control_master control_path
+        control_persist predictive_echo compression bind_address bind_interface session_type stdin_null
         fork_after_authentication exit_on_forward_failure local_command permit_local_command host_key_alias connect_timeout
         connection_attempts);
     append!(identity_files local_forwards remote_forwards dynamic_forwards unapplied certificate_files send_env none_set);
@@ -1546,7 +1704,7 @@ Host *
         assert_eq!(keystroke_interval(None).unwrap(), Some(Duration::from_millis(20)));
         assert_eq!(keystroke_interval(Some("no")).unwrap(), None);
         assert_eq!(keystroke_interval(Some("interval:80")).unwrap(), Some(Duration::from_millis(80)));
-        assert_eq!(keystroke_interval(Some("interval:0")).unwrap(), None);
+        assert!(keystroke_interval(Some("interval:0")).is_err());
         assert!(keystroke_interval(Some("interval:xyz")).is_err() && keystroke_interval(Some("500")).is_err());
         let c = parse("Host *\n ObscureKeystrokeTiming interval:50\n", "x", Path::new("/x"), false);
         assert_eq!(c.obscure_keystrokes.as_deref(), Some("interval:50"));
@@ -1565,9 +1723,14 @@ Host *
     #[test]
     fn includes() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(parse("Include bad[*.conf", "box", dir.path(), true).bad_option.is_some());
+        assert!(parse("Include *.conf", "box", dir.path(), true).bad_option.is_none());
         std::fs::create_dir(dir.path().join("conf.d")).unwrap();
         write_config(dir.path().join("conf.d/a.conf"), "Host box\n  HostName 192.0.2.7\n").unwrap();
         write_config(dir.path().join("conf.d/b.conf"), "Host box\n  HostName ignored\n  User u\n").unwrap();
+        std::fs::create_dir(dir.path().join("conf.d/deeper")).unwrap();
+        write_config(dir.path().join("conf.d/deeper/c.conf"), "Port 51\n").unwrap();
+        assert_eq!(expand_include(dir.path(), "**/*.conf").unwrap().len(), 2);
         let c = parse("Include conf.d/*.conf\nHost box\n  Port 9\n", "box", dir.path(), true);
         assert_eq!(c.hostname.as_deref(), Some("192.0.2.7"));
         assert_eq!(c.user.as_deref(), Some("u"));
@@ -1787,6 +1950,42 @@ mod match_tests {
         assert_eq!((c.proxy_jump, c.remote_command, c.needs_proxy), (None, None, false));
         let c = lookup(home.path(), "h", &Sources { ssh_config: Some(home.path().join(".ssh/config")), ..Default::default() });
         assert_eq!(c.proxy_jump.as_deref(), Some("gate"));
+    }
+
+    #[test]
+    fn cli_none_and_match_context_survive_merging() {
+        let home = tempfile::tempdir().unwrap();
+        let f = home.path().join("ssh");
+        write_config(&f, "RemoteCommand echo unwanted\nMatch user alice host node\n BatchMode yes\n").unwrap();
+        let sources = Sources {
+            full: true, ssh_config: Some(f),
+            overrides: ["RemoteCommand none", "User alice", "HostName node", "SetEnv ONE=1", "SetEnv TWO=2"]
+                .map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let cfg = lookup(home.path(), "alias", &sources);
+        assert_eq!(cfg.batch_mode, Some(true));
+        assert_eq!(cfg.remote_command, None);
+        assert_eq!(cfg.set_env, ["ONE=1"]);
+        assert!(cfg.for_ssh.contains(&"RemoteCommand=none".to_string()));
+    }
+
+    #[test]
+    fn validated_paths_and_final_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let f = home.path().join("ssh");
+        write_config(&f, "Host box\n HostName real\nMatch final\nHost real\n Port 2222\n IdentityFile key-%n-%p-%%\n").unwrap();
+        let mut src = Sources { full: true, ssh_config: Some(f), ..Default::default() };
+        let resolve = |s: &Sources| crate::client::Target::resolve_with("box", None, Some(home.path()), s);
+        let t = resolve(&src).unwrap();
+        assert_eq!(t.port, 2222);
+        assert_eq!(t.identity_files, [PathBuf::from("key-box-2222-%")]);
+        for opt in ["ControlMaster ask", "ControlMaster autoask", "ControlPath /tmp/%z", "Port 0",
+                    "UserKnownHostsFile ${BROKEN", "SetEnv NAME", "SendEnv A=B", "ServerAliveInterval invalid",
+                    "ConnectionAttempts 0", "Port 1 2", "Port \"3456", "Match all host box"] {
+            src.overrides = vec![opt.into()];
+            assert!(resolve(&src).is_err(), "{opt}");
+        }
     }
 
     /// The command line's user is what `Match user` and `%r` see, ahead of `User`.

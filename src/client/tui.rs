@@ -1259,6 +1259,9 @@ async fn probe(target: Target, id: Arc<Identity>) -> (Probe, Option<KeyState>) {
         // Reached through a proxy: connecting directly could reveal this machine's address.
         return (Probe::NoQshd, None);
     }
+    if target.https_path.is_some() {
+        return (Probe::Unchecked("reached through HTTPS"), None);
+    }
     if target.proxy_jump.is_some() {
         return (Probe::Unchecked("reached through a jump host"), None);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "qsh"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Secure shell over QUIC with automatic TCP fallback"
 license = "GPL-3.0-only"
@@ -70,6 +70,7 @@ pam = []
 
 [dependencies]
 anyhow = "1"
+glob = "0.3"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -79,8 +80,16 @@ dirs = "6"
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 futures = "0.3"
 hmac = "0.12"
+http = "1"
+h2 = "0.4"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+webpki-roots = "1"
 qrcode = { version = "0.14", default-features = false }
 postcard = { version = "1", features = ["use-std"] }
+# The pinned proto version exposes the negotiated group on HandshakeData.
+# Enable just that field, without switching the TLS backend via quinn's test feature.
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["__rustls-post-quantum-test"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

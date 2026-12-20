@@ -70,21 +70,14 @@ pub fn host_id(host: &str, port: u16) -> String {
     }
 }
 
-/// Reads a trust file. `Ok(None)`: it is owned by someone but the user or
-/// root, or anyone may write it (checked on the open file, not the name).
-/// Group write is let through: with per-user groups (umask 002) it is the norm.
+/// Refuse untrusted pins even when a permissive umask was used.
 fn read_trusted(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let mut f = fs::File::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = f.metadata()?;
-        let me = crate::platform::uid();
-        if (m.uid() != 0 && m.uid() != me) || m.mode() & 0o002 != 0 {
-            return Ok(None);
-        }
-    }
+    let mut f = match crate::platform::trusted_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
@@ -195,8 +188,12 @@ impl KnownHosts {
         let mut opts = OpenOptions::new();
         opts.read(true).append(true).create(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
         let mut f = opts.open(path)?;
+        crate::platform::check_trusted(&f)?;
         let id = id.to_ascii_lowercase();
         let name = if self.hash { hash_name(&id) } else { id };
         let mut line = format!("{name} {}\n", key.to_openssh(""));
@@ -311,6 +308,23 @@ mod tests {
         assert_eq!(kh.lookup("192.0.2.9").unwrap(), Some(d));
         assert_eq!(kh.lookup("alias.example").unwrap(), Some(d));
         assert_eq!(kh.lookup("example.com").unwrap(), Some(a));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_pins_are_neither_read_nor_extended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let kh = KnownHosts::new(path.clone());
+        let key = Identity::generate().public();
+        kh.add("test", key).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        crate::platform::set_mode(&path, 0o660).unwrap();
+        assert!(kh.lookup("test").is_err());
+        assert!(kh.add("other", key).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        crate::platform::set_mode(&path, 0o600).unwrap();
+        assert_eq!(kh.lookup("test").unwrap(), Some(key));
     }
 
     #[test]

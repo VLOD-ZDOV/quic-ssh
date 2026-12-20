@@ -5,6 +5,40 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Open daemon configuration and trust inputs once. Check the open
+/// descriptor before reading. Never follow a final symlink on Unix.
+pub(crate) fn trusted_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    check_trusted(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn check_trusted(file: &File) -> io::Result<()> {
+    let m = file.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (m.uid() != 0 && m.uid() != nix::unistd::geteuid().as_raw()) || m.mode() & 0o022 != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad owner or permissions (must not be group/world writable)"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn trusted_text(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    trusted_file(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Creates a new file readable only by the owner (0600 on Unix). Fails if it exists.
 pub fn create_private(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();

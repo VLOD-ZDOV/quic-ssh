@@ -1180,12 +1180,19 @@ fn bind_local_unix(path: &str) -> Result<(tokio::net::UnixListener, SocketFile)>
 }
 
 /// `-W host:port`: connects stdin/stdout to `host:port` through the server.
-pub async fn stdio(conn: &Conn, spec: &str) -> Result<()> {
-    let parts = split_spec(spec)?;
-    let (send, recv) = match parts.as_slice() {
-        [path] if is_path(path) => open_direct_local(conn, path).await?,
-        [host, port] => open_direct(conn, host, parse_port(port, spec)?).await?,
+pub fn stdio_dest(spec: &str) -> Result<Dest> {
+    match split_spec(spec)?.as_slice() {
+        [path] if is_path(path) => Ok(Dest::Unix(path.clone())),
+        [host, port] if !host.is_empty() => Ok(Dest::Tcp { host: host.clone(), port: parse_port(port, spec)? }),
         _ => bail!("-W expects host:port or a socket path, got {spec:?}"),
+    }
+}
+
+pub async fn stdio(conn: &Conn, dest: Dest) -> Result<()> {
+    let (send, recv) = match dest {
+        Dest::Unix(path) => open_direct_local(conn, &path).await?,
+        Dest::Tcp { host, port } => open_direct(conn, &host, port).await?,
+        Dest::Socks => bail!("-W requires a fixed destination"),
     };
     crate::transport::bridge(tokio::io::stdin(), tokio::io::stdout(), send, recv).await
 }

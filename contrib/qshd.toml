@@ -17,6 +17,11 @@
 # false: UDP only, e.g. on port 22 next to sshd.
 # tcp = true
 
+# Native HTTPS via Caddy or Nginx, see docs/caddy.ru.md. This replaces both direct
+# listeners with one local HTTP/2 backend. Set listen to "127.0.0.1:4422",
+# keep tcp enabled, then uncomment the next setting and restart qshd.
+#   http_path = "/qshdpath"
+
 # Default: host_ed25519 in /etc/qsh (root) or ~/.config/qsh, even with -c elsewhere.
 # host_key = "/etc/qsh/host_ed25519"
 

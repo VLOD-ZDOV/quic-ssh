@@ -23,6 +23,9 @@ pub struct ServerConfig {
     /// only, so it can share a port number with sshd (e.g. 22) for `qsh --full`.
     #[serde(deserialize_with = "flag")]
     pub tcp: bool,
+    /// Serve only the streaming HTTP/2 backend for a local HTTPS reverse proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
     /// Host key path; defaults to `host_ed25519` in qshd's config dir
     /// (`/etc/qsh` or `~/.config/qsh`), even with `--config` elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -697,7 +700,7 @@ impl MatchBlock {
 /// (`[set_env]`, `[subsystems]`) because it came after the table's header.
 /// The test `setting_names_are_complete` keeps it in sync.
 const SETTING_NAMES: &[&str] = &[
-    "listen", "tcp", "host_key", "use_ssh_authorized_keys", "use_qsh_authorized_keys", "authorized_keys_file",
+    "listen", "tcp", "http_path", "host_key", "use_ssh_authorized_keys", "use_qsh_authorized_keys", "authorized_keys_file",
     "authorized_principals_file", "allow_tcp_forwarding", "disable_forwarding", "allow_stream_local_forwarding",
     "stream_local_bind_mask", "stream_local_bind_unlink", "x11_forwarding", "x11_display_offset", "x11_use_localhost",
     "xauth_location", "permit_tunnel", "permit_open", "permit_listen", "max_connections", "max_startups",
@@ -817,6 +820,7 @@ impl Default for ServerConfig {
         ServerConfig {
             listen: SocketAddr::from(([0u16; 8], crate::DEFAULT_PORT)),
             tcp: true,
+            http_path: None,
             host_key: None,
             use_ssh_authorized_keys: true,
             use_qsh_authorized_keys: true,
@@ -979,7 +983,7 @@ impl ServerConfig {
 
     /// Loads `path`, or `None` if it does not exist.
     pub fn load_optional(path: &Path) -> Result<Option<ServerConfig>> {
-        let cfg: ServerConfig = match std::fs::read_to_string(path) {
+        let cfg: ServerConfig = match crate::platform::trusted_text(path) {
             Ok(text) => match toml::from_str(&text) {
                 Ok(cfg) => cfg,
                 // Read as written first, so that an error points at its line;
@@ -1003,6 +1007,9 @@ impl ServerConfig {
 
     /// Limits of 0 would silently refuse every connection or login.
     fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.http_path {
+            crate::transport::https::check_backend(self.listen, self.tcp, path)?;
+        }
         for (name, value) in [
             ("max_connections", self.max_connections),
             ("max_startups", self.max_startups),

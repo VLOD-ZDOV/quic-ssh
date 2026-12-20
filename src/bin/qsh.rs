@@ -369,26 +369,6 @@ fn main() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         finish(rt.block_on(master_main(a)));
     }
-    // ForkAfterAuthentication in the config means -f.
-    #[cfg(unix)]
-    let master = std::env::var_os(MASTER_FD).is_some();
-    #[cfg(not(unix))]
-    let master = false;
-    if !a.background && !master && a.control_command.is_none() && std::env::var_os("QSH_NO_FORK").is_none() {
-        if let Some(dest) = &a.destination {
-            if Target::resolve(dest, a.port, &sources(&a)).is_ok_and(|t| t.fork_after_authentication) {
-                a.background = true;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    if a.background {
-        finish(Err(anyhow!("-f (going to the background) is not supported on this system")));
-    }
-    #[cfg(unix)]
-    if a.background && std::env::var_os(DAEMON_FD).is_none() {
-        finish(run_in_background(&args));
-    }
     init_logging(a.verbose, a.quiet);
     for ignored in &a.ignored {
         tracing::debug!("ignoring {ignored}");
@@ -666,7 +646,11 @@ fn sources(a: &SshArgs) -> Sources {
         overrides.push(format!("ProxyJump {j}"));
     }
     overrides.extend(a.override_lines());
-    Sources { full: a.full, overrides, ssh_config: a.config_file.clone(), user: a.login.clone() }
+    Sources {
+        full: a.full, overrides, ssh_config: a.config_file.clone(), user: a.login.clone(),
+        port: a.port, stdio: a.stdio_forward.is_some(), control_path: a.control_path.clone(), command: a.command.join(" "),
+        session: if a.no_command || a.stdio_forward.is_some() { "none" } else if a.subsystem { "subsystem" } else if a.command.is_empty() { "shell" } else { "exec" }.into(),
+    }
 }
 
 async fn tool_main(cli: ToolCli) -> Result<i32> {
@@ -871,6 +855,15 @@ fn download(url: &str, to: &Path) -> Result<()> {
 
 /// `-G`: prints the resolved settings, like ssh. Tools (e.g. git) also use it
 /// to detect an OpenSSH-compatible client.
+fn display_forward(f: &Forward, full: bool) -> String {
+    if !full { return f.describe(); }
+    let (listen, dest) = f.config_args();
+    match &f.dest {
+        forward::Dest::Tcp { host, port } => format!("{listen} [{host}]:{port}"),
+        _ => dest.map_or_else(|| listen.clone(), |d| format!("{listen} {d}")),
+    }
+}
+
 fn print_config(t: &Target) {
     print!("{}", config_lines(t));
 }
@@ -879,7 +872,8 @@ fn print_config(t: &Target) {
 /// of the config (-A/-a, -t/-T, --accept-new-host), so -G shows what it gets.
 fn with_switches(mut t: Target, a: &SshArgs) -> Target {
     t.forward_agent = a.forward_agent.unwrap_or(t.forward_agent);
-    if a.no_tty {
+    t.identity_files.splice(..0, a.identities.iter().cloned());
+    if a.no_tty || a.no_command || a.stdio_forward.is_some() {
         t.request_tty = Some("no".into());
     } else if a.tty > 0 {
         t.request_tty = Some(if a.tty >= 2 { "force" } else { "yes" }.into());
@@ -909,6 +903,10 @@ fn config_lines(t: &Target) -> String {
     if let Some(j) = &t.proxy_jump {
         line("proxyjump", j);
     }
+    if let Some(path) = &t.https_path {
+        line("httpspath", path);
+        if let Some(ca) = &t.https_ca_file { line("httpscafile", &ca.display().to_string()); }
+    }
     if let Some(c) = &t.proxy_command {
         line("proxycommand", c);
     }
@@ -926,10 +924,11 @@ fn config_lines(t: &Target) -> String {
     line("numberofpasswordprompts", &t.password_prompts);
     let user_file = t.known_hosts_file.clone().or_else(|| home_dir().ok().map(|h| qsh_dir(&h).join("known_hosts")));
     if let Some(f) = user_file {
-        line("userknownhostsfile", &f.display());
+        let paths = std::iter::once(&f).chain(t.known_hosts_read_also.iter().take(t.extra_user_files));
+        line("userknownhostsfile", &paths.map(|p| p.display().to_string()).collect::<Vec<_>>().join(" "));
     }
     // The further files qsh only reads: more UserKnownHostsFiles and GlobalKnownHostsFile.
-    let read_also: Vec<String> = t.known_hosts_read_also.iter().map(|f| f.display().to_string()).collect();
+    let read_also: Vec<String> = t.known_hosts_read_also.iter().skip(t.extra_user_files).map(|f| f.display().to_string()).collect();
     line("globalknownhostsfile", &if read_also.is_empty() { "none".to_string() } else { read_also.join(" ") });
     if let Some(c) = &t.known_hosts_command {
         line("knownhostscommand", c);
@@ -944,7 +943,13 @@ fn config_lines(t: &Target) -> String {
         (_, on) => line("forwardagent", &yes_no(on)),
     }
     line("forwardx11", &yes_no(t.forward_x11.is_some()));
-    line("forwardx11trusted", &yes_no(t.forward_x11 == Some(true)));
+    line("forwardx11trusted", &yes_no(t.x11_trusted));
+    if let Some(command) = &t.remote_command {
+        line("remotecommand", command);
+    }
+    for (name, value) in &t.set_env {
+        line("setenv", &format!("{name}={value}"));
+    }
     line("identitiesonly", &yes_no(t.identities_only));
     line("requesttty", &t.request_tty.as_deref().unwrap_or("auto"));
     if let Some(c) = &t.local_command {
@@ -956,9 +961,32 @@ fn config_lines(t: &Target) -> String {
 
 /// `--save NAME`: keeps the connection for `qsh NAME` and `qsh ui`, then
 /// it is made as usual.
-fn save_connection(name: &str, dest: &str, a: &SshArgs) -> Result<()> {
+fn save_connection(name: &str, dest: &str, a: &SshArgs, target: &Target) -> Result<()> {
     use qsh::client::saved;
-    let (entry, left_out) = saved::from_args(name, dest, a).context("--save")?;
+    let dest = if dest.starts_with("https://") { &target.alias } else { dest };
+    let (mut entry, mut left_out) = saved::from_args(name, dest, a).context("--save")?;
+    if let Some(path) = &target.https_path {
+        entry.options.retain(|line| {
+            let key = line.split([' ', '=', '\t']).next().unwrap_or("");
+            !key.eq_ignore_ascii_case("httpspath") && !key.eq_ignore_ascii_case("httpscafile")
+        });
+        entry.options.insert(0, format!("HTTPSPath {path}"));
+        if let Some(ca) = &target.https_ca_file {
+            let name = ca.to_str().context("cannot save non-UTF-8 HTTPSCAFile")?;
+            if name.contains('"') { bail!("cannot save HTTPSCAFile with a double quote"); }
+            entry.options.insert(0, format!("HTTPSCAFile \"{name}\""));
+        }
+    }
+    entry.host.clone_from(&target.host);
+    entry.port = Some(target.port);
+    entry.user = Some(target.user.clone());
+    if entry.identity.is_none() {
+        entry.identity = target.identity_files.first().map(|p| p.display().to_string());
+    }
+    if target.alias != target.host {
+        left_out.push("alias-specific options beyond address, user, port and first identity".into());
+    }
+    entry.validate()?;
     let home = home_dir()?;
     let mut all = saved::load(&home)?;
     let exists = all.iter().any(|s| s.name == name);
@@ -1046,6 +1074,9 @@ fn limit_to_build(a: &mut SshArgs, t: &mut Target) -> Result<()> {
 }
 
 async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
+    if let Some(why) = &a.invalid {
+        bail!("{why}");
+    }
     if let Some(why) = a.refused.clone() {
         if a.full {
             return exec_openssh("ssh", without_qsh_options(&args[1..]), &why);
@@ -1061,9 +1092,6 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
     };
     if a.save_force && a.save.is_none() {
         bail!("--force goes with --save NAME");
-    }
-    if let Some(name) = &a.save {
-        save_connection(name, &dest, &a)?;
     }
     let mut target = match Target::resolve(&dest, a.port, &sources(&a)) {
         Ok(t) => t,
@@ -1084,16 +1112,18 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
         target.port,
         target.alt_ports.iter().map(|p| format!(" or {p}")).collect::<String>()
     );
-    if a.print_config {
-        print_config(&with_switches(target, &a));
-        return Ok(0);
-    }
-    if let Some(cmd) = &a.control_command {
+    if let Some(cmd) = a.control_command.as_ref().filter(|_| !a.print_config) {
         // With --full, a master qsh does not have is ssh's.
         if a.full && !target.sharing.path.as_ref().is_some_and(|p| p.exists()) {
             return exec_openssh("ssh", without_qsh_options(&args[1..]), "no qsh connection master for -O");
         }
         return control_command(&target, cmd, &a).await;
+    }
+    // Keep the original arguments for ssh and --save. ssh processes its own
+    // RemoteCommand when it reads the file.
+    let original = a.clone();
+    if a.control_command.is_none() && std::env::var_os("QSH_NO_FORK").is_none() {
+        a.background |= target.fork_after_authentication;
     }
     // Session settings from the config, as if given on the command line.
     if let Some(remote) = &target.remote_command {
@@ -1108,6 +1138,13 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
         Some("subsystem") => a.subsystem = true,
         Some(other) => bail!("unknown SessionType {other:?} (none, subsystem, default)"),
     }
+    if a.subsystem && a.no_command {
+        bail!("cannot combine a subsystem and SessionType none");
+    }
+    if a.subsystem && a.command.is_empty() {
+        bail!("-s needs a subsystem name, e.g. `qsh -s host sftp`");
+    }
+    let stdio = a.stdio_forward.as_deref().map(forward::stdio_dest).transpose()?;
     a.stdin_null |= target.stdin_null;
     // A session runs a login shell or a command; -N, -W and subsystems do not.
     if !(a.no_command || a.subsystem || a.stdio_forward.is_some()) {
@@ -1120,9 +1157,6 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
     }
     if a.background && !a.no_command && a.command.is_empty() && a.stdio_forward.is_none() {
         bail!("cannot go to the background (-f) without a command or -N");
-    }
-    if a.full && target.needs_proxy {
-        return exec_openssh("ssh", ssh_args(&a, &target), "the ssh config uses ProxyJump/ProxyCommand");
     }
     let quiet = a.quiet || target.quiet;
     // ClearAllForwardings drops the forwards from the config and the command line.
@@ -1155,8 +1189,34 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
         }
     }
 
+    // A background child receives the same argv. Only the parent saves.
+    #[cfg(unix)]
+    let save_here = std::env::var_os(DAEMON_FD).is_none();
+    #[cfg(not(unix))]
+    let save_here = true;
+    if let Some(name) = original.save.as_ref().filter(|_| save_here) {
+        save_connection(name, &dest, &original, &target)?;
+    }
+    if a.print_config {
+        target.local_forwards = locals.iter().map(|(f, _)| display_forward(f, a.full)).collect();
+        target.remote_forwards = remotes.iter().map(|(f, _)| display_forward(f, a.full)).collect();
+        target.dynamic_forwards = dynamics.iter().map(|(f, _)| f.config_args().0).collect();
+        print_config(&with_switches(target, &a));
+        return Ok(0);
+    }
+    #[cfg(not(unix))]
+    if a.background {
+        bail!("-f (going to the background) is not supported on this system");
+    }
+    #[cfg(unix)]
+    if a.background && std::env::var_os(DAEMON_FD).is_none() {
+        return run_in_background(args);
+    }
+    if a.full && target.needs_proxy {
+        return exec_openssh("ssh", ssh_args(&original, &target), "the ssh config uses ProxyJump/ProxyCommand");
+    }
     if a.full && target.permit_remote_open && remotes.iter().any(|(f, _)| matches!(f.dest, forward::Dest::Socks)) {
-        return exec_openssh("ssh", ssh_args(&a, &target), "PermitRemoteOpen applies to this dynamic remote forward");
+        return exec_openssh("ssh", ssh_args(&original, &target), "PermitRemoteOpen applies to this dynamic remote forward");
     }
     // -A / ForwardAgent: the agent qsh itself would use.
     let agent = match a.forward_agent.unwrap_or(target.forward_agent) {
@@ -1234,7 +1294,7 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
     let conn = match connected {
         Ok(c) => Arc::new(c),
         Err(e) if a.full && e.is::<Unreachable>() => {
-            return exec_openssh("ssh", ssh_args(&a, &target), &format!("{e:#}"));
+            return exec_openssh("ssh", ssh_args(&original, &target), &format!("{e:#}"));
         }
         Err(e) => return Err(with_doctor_hint(e, &target)),
     };
@@ -1247,21 +1307,16 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
             eprintln!("qsh: warning: {o} is not supported by qsh and has no effect");
         }
     }
-    if let Some(spec) = &a.stdio_forward {
-        forward::stdio(&conn, spec).await?;
-        conn.close().await;
-        return Ok(0);
-    }
     let forwarder = forward::Forwarder::new(conn.clone(), a.gateway_ports, target.permit_remote_open, target.loopback_fallback);
     // This run's own forwards, taken back before a master waits for others.
     let mut own: Vec<(char, String)> = Vec::new();
     for (kind, list) in [('L', locals), ('D', dynamics)] {
-        for (f, required) in list {
+        for (f, _) in list {
             let spec = f.describe();
             match forwarder.local(kind, f).await {
                 Ok(()) => own.push((kind, spec)),
                 // Like ssh: a forward from the config that cannot bind is only a warning.
-                Err(e) if !required && !target.exit_on_forward_failure => eprintln!("qsh: warning: forward {spec}: {e:#}"),
+                Err(e) if !target.exit_on_forward_failure => eprintln!("qsh: warning: forward {spec}: {e:#}"),
                 Err(e) => return Err(e.context(format!("-{kind} {spec}"))),
             }
         }
@@ -1297,6 +1352,13 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
             }
             Err(e) => return Err(e.context(format!("remote forward {spec}"))),
         }
+    }
+    if let Some(dest) = stdio {
+        #[cfg(unix)]
+        if a.background { detach(DAEMON_FD, "ok", false)?; }
+        forward::stdio(&conn, dest).await?;
+        conn.close().await;
+        return Ok(0);
     }
     if let Some(path) = agent {
         forwarder.agent(path, quiet).await;
@@ -1362,9 +1424,6 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
     }
     let command = (!a.command.is_empty()).then(|| a.command.join(" "));
     let subsystem = a.subsystem.then(|| command.clone()).flatten();
-    if a.subsystem && subsystem.is_none() {
-        bail!("-s needs a subsystem name, e.g. `qsh -s host sftp`");
-    }
     let stdin_tty = std::io::stdin().is_terminal() && !a.stdin_null && !a.background;
     let pty = if subsystem.is_some() || a.no_tty {
         false
@@ -1523,7 +1582,24 @@ fn with_doctor_hint(e: anyhow::Error, target: &Target) -> anyhow::Error {
 fn without_qsh_options(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = args.iter();
+    let mut have_destination = false;
     while let Some(arg) = it.next() {
+        if !arg.starts_with('-') || arg == "-" {
+            out.push(arg.clone());
+            if have_destination {
+                out.extend(it.cloned());
+                break;
+            }
+            have_destination = true;
+            continue;
+        }
+        if !arg.starts_with("--") {
+            out.push(arg.clone());
+            if arg[1..].find(|c| WITH_VALUE.contains(c)).is_some_and(|i| i + 2 == arg.len()) {
+                out.extend(it.next().cloned());
+            }
+            continue;
+        }
         if arg == "--" {
             out.push(arg.clone());
             out.extend(it.cloned());
@@ -1743,7 +1819,7 @@ async fn cp(paths: &[String], (recursive, compress): (bool, bool), args: &ConnAr
         let result = match (job, recursive) {
             (Direction::Upload { local, remote }, false) => copy::upload(&conn, &local, &remote, compress).await,
             (Direction::Upload { local, remote }, true) => copy::upload_tree(&conn, &local, &remote, compress).await,
-            (Direction::Download { remote, local }, _) => match copy::glob(&conn, &remote).await {
+            (Direction::Download { remote, local }, _) => match copy::download_sources(&conn, &remote, recursive).await {
                 Ok(None) if recursive => copy::download_tree(&conn, &remote, &local, compress).await,
                 Ok(None) => copy::download(&conn, &remote, &local, compress).await,
                 Ok(Some(found)) if found.len() > 1 && !local.is_dir() => {
@@ -1795,6 +1871,12 @@ mod tests {
             without_qsh_options(&args("--full --port 2222 --login=bob --identity k --transport tcp --transport=quic -v host -- --port")),
             args("-p 2222 -l bob -i k -v host -- --port")
         );
+    }
+
+    #[test]
+    fn handoff_keeps_command_arguments_and_option_values() {
+        let args = ["--full", "-i", "--port", "host", "-v", "cmd", "--port", "80", "--force", "", "a b"].map(String::from);
+        assert_eq!(without_qsh_options(&args), args[1..]);
     }
 
     #[test]

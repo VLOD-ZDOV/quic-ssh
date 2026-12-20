@@ -6,8 +6,6 @@
 //!
 //! X25519 is ring's, ML-KEM is libcrux's (Rust).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768KeyPair, MlKem768PublicKey};
 use rand::RngCore;
 use rustls::crypto::ring::kx_group::X25519;
@@ -23,14 +21,6 @@ const X25519_LEN: usize = 32;
 const ENCAPSULATION_KEY_LEN: usize = 1184;
 /// The server's ML-KEM share: a ciphertext.
 const CIPHERTEXT_LEN: usize = 1088;
-
-static COMPLETED: AtomicU64 = AtomicU64::new(0);
-
-/// How many hybrid key exchanges this process has finished; a connection
-/// made in between two readings that differ had one (`qsh -v` says so).
-pub fn completed() -> u64 {
-    COMPLETED.load(Ordering::Relaxed)
-}
 
 fn random<const N: usize>() -> Zeroizing<[u8; N]> {
     let mut bytes = Zeroizing::new([0u8; N]);
@@ -59,7 +49,6 @@ const INVALID_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeySha
 /// Both secrets in the order the group defines: ML-KEM's, then X25519's.
 fn combine(post_quantum: &[u8], classical: &[u8]) -> SharedSecret {
     let secret = Zeroizing::new([post_quantum, classical].concat());
-    COMPLETED.fetch_add(1, Ordering::Relaxed);
     SharedSecret::from(&secret[..])
 }
 

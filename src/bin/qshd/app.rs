@@ -190,6 +190,9 @@ fn load_config(path: Option<PathBuf>, required: bool) -> Result<(ServerConfig, P
         true => (ServerConfig::load(&path)?, true),
         false => ServerConfig::load_optional(&path)?.map_or((ServerConfig::default(), false), |c| (c, true)),
     };
+    // The same validation runs on startup, -t/-T and before a reload
+    // replaces the active configuration.
+    server::validate_trust_files(&cfg)?;
     let key = cfg.host_key.clone().unwrap_or_else(|| dir.join("host_ed25519"));
     let mut cfg = cfg;
     if cfg.host_certificate.is_none() {
@@ -417,7 +420,7 @@ fn init(config: Option<PathBuf>) -> Result<()> {
     let id = host_key(&key_path)?;
     println!("Host key:    {}", key_path.display());
     println!("Fingerprint: {}", id.public().fingerprint());
-    println!("Listening:   {} ({})", cfg.listen, if cfg.tcp { "UDP + TCP" } else { "UDP only" });
+    println!("Listening:   {} ({})", cfg.listen, if cfg.http_path.is_some() { "HTTP/2 backend" } else if cfg.tcp { "UDP + TCP" } else { "UDP only" });
     Ok(())
 }
 
@@ -615,8 +618,9 @@ fn serve(config: Option<PathBuf>, listen: Option<std::net::SocketAddr>) -> Resul
             (false, Ok(name)) => format!("only {name} can log in (qshd is not root)"),
             (false, Err(_)) => "only this user can log in (qshd is not root)".to_string(),
         };
+        let access = if cfg.http_path.is_some() { "local reverse proxy only" } else { "the firewall must let it in" };
         tracing::info!(
-            "listening on {} ({}; the firewall must let it in), host key {}; {who}",
+            "listening on {} ({}; {access}), host key {}; {who}",
             listener.local_addr()?,
             listener.transports(),
             host.public().fingerprint()

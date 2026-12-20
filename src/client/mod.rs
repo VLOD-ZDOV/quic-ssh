@@ -92,6 +92,7 @@ pub struct Target {
     /// `UserKnownHostsFile`s and `GlobalKnownHostsFile` (default
     /// /etc/qsh/known_hosts).
     pub known_hosts_read_also: Vec<PathBuf>,
+    pub extra_user_files: usize,
     /// `HashKnownHosts`: add host names hashed.
     pub hash_known_hosts: bool,
     /// `KnownHostsCommand` (run once per connection) and its output.
@@ -108,6 +109,7 @@ pub struct Target {
     pub password_prompts: u32,
     /// X11 forwarding (`ForwardX11`, `-X`/`-Y`): `Some(trusted)`.
     pub forward_x11: Option<bool>,
+    pub x11_trusted: bool,
     /// How long an untrusted cookie stays valid (seconds, 0: no limit) and the xauth program.
     pub x11_timeout: u32,
     pub xauth: String,
@@ -160,6 +162,9 @@ pub struct Target {
     /// `ProxyCommand` (qsh's config or `-o`): the connection runs over its
     /// stdin and stdout.
     pub proxy_command: Option<String>,
+    /// A streaming HTTPS reverse proxy carrying the normal qsh TLS session.
+    pub https_path: Option<String>,
+    pub https_ca_file: Option<PathBuf>,
     /// `SendEnv` patterns and `SetEnv` variables for sessions.
     pub send_env: Vec<String>,
     pub set_env: Vec<(String, String)>,
@@ -232,7 +237,7 @@ pub fn parse_escape(v: Option<&str>) -> Result<Option<u8>> {
     Ok(match v {
         None => Some(b'~'),
         Some(v) if v.eq_ignore_ascii_case("none") => None,
-        Some(v) if v.len() == 2 && v.starts_with('^') => Some(v.as_bytes()[1].to_ascii_uppercase() & 0x1f),
+        Some(v) if v.len() == 2 && v.starts_with('^') && (b'@'..=b'_').contains(&v.as_bytes()[1].to_ascii_uppercase()) => Some(v.as_bytes()[1].to_ascii_uppercase() & 0x1f),
         Some(v) if v.len() == 1 => Some(v.as_bytes()[0]),
         Some(v) => bail!("bad escape character {v:?}"),
     })
@@ -331,6 +336,15 @@ impl Target {
 
     pub fn resolve_with(s: &str, port: Option<u16>, home: Option<&Path>, sources: &config::Sources) -> Result<Target> {
         let full = sources.full;
+        let (s, url_path) = match s.strip_prefix("https://") {
+            Some(url) => {
+                let i = url.find('/').ok_or_else(|| ConfigError("expected https://host/path".into()))?;
+                let (authority, path) = url.split_at(i);
+                transport::https::check_path(path).map_err(|e| ConfigError(e.to_string()))?;
+                (authority, Some(path.to_owned()))
+            }
+            None => (s, None),
+        };
         let (user, rest) = match s.rsplit_once('@') {
             Some((u, r)) if !u.is_empty() => (Some(u.to_string()), r),
             Some(_) => bail!("empty user name in {s:?}"),
@@ -367,9 +381,11 @@ impl Target {
         if let Some(u) = cli_user.as_deref().filter(|u| !crate::proto::valid_user_name(u)) {
             bail!("invalid user name {u:?}");
         }
-        let lookup_sources = config::Sources { user: cli_user.clone(), ..sources.clone() };
+        if port.or(parsed_port) == Some(0) { return Err(ConfigError("invalid port 0".into()).into()); }
+        let parsed_port = parsed_port.or(url_path.as_ref().map(|_| 443));
+        let lookup_sources = config::Sources { user: cli_user.clone(), port: port.or(parsed_port), ..sources.clone() };
         let cfg = home.map(|h| config::lookup(h, alias, &lookup_sources)).unwrap_or_default();
-        if let Some(why) = cfg.refuse_connection.as_ref().or(cfg.bad_option.as_ref()) {
+        if let Some(why) = cfg.refuse_connection.as_ref().or(cfg.bad_option.as_ref()).or(cfg.bad_file.as_ref()).or(cfg.canonicalize_failed.as_ref()) {
             return Err(ConfigError(why.clone()).into());
         }
         if let Some(keyword) = &cfg.refused {
@@ -388,36 +404,19 @@ impl Target {
             bail!("invalid user name {user:?}");
         }
         let local = local_user().unwrap_or_default();
-        let expand = |f: &str| home.map(|h| config::expand_path(f, h, &host, &user, &local));
-        let identity_files = cfg.identity_files.iter().filter_map(|f| expand(f)).collect();
-        if let Some(why) = cfg.bad_file.as_ref().or(cfg.canonicalize_failed.as_ref()) {
-            bail!("{why}");
-        }
-        let known_hosts_file = cfg.user_known_hosts_file.as_deref().and_then(expand);
-        let global = cfg.global_known_hosts_files.clone().unwrap_or_else(|| vec![GLOBAL_KNOWN_HOSTS.to_string()]);
-        let known_hosts_read_also = cfg
-            .more_known_hosts_files
-            .iter()
-            .filter(|f| !f.eq_ignore_ascii_case("none"))
-            .chain(global.iter().filter(|g| !g.eq_ignore_ascii_case("none")))
-            .filter_map(|f| expand(f))
-            .collect();
-        let certificate_files = cfg.certificate_files.iter().filter_map(|f| expand(f)).collect();
-        let forward_agent_socket = cfg.forward_agent_socket.as_deref().and_then(|v| match v.strip_prefix('$') {
-            Some(var) => std::env::var_os(var).map(PathBuf::from),
-            None => expand(v),
-        });
-        let identity_agent = match cfg.identity_agent.as_deref() {
-            None => None,
-            Some(v) if v.eq_ignore_ascii_case("none") => Some(None),
-            Some(v) if v == "SSH_AUTH_SOCK" || v == "$SSH_AUTH_SOCK" => None,
-            Some(v) => Some(expand(v)),
-        };
         let cli_port = port.or(parsed_port);
         // An explicit qsh port (command line, -o or ~/.config/qsh/config) is used
         // as is. Otherwise `--full` looks for qshd both on the ssh port (UDP-only
         // qshd next to sshd) and on the standard qsh port.
+        let https_path = url_path.or(cfg.https_path);
+        if let Some(path) = &https_path {
+            transport::https::check_path(path).map_err(|e| ConfigError(e.to_string()))?;
+            if cfg.proxy_command.is_some() || cfg.proxy_jump.is_some() || cfg.needs_proxy {
+                return Err(ConfigError("HTTPS cannot be combined with ProxyCommand or ProxyJump".into()).into());
+            }
+        }
         let (port, alt_ports) = match cli_port.or(cfg.port) {
+            None if https_path.is_some() => (443, Vec::new()),
             Some(p) => (p, Vec::new()),
             None if full => {
                 let ssh_port = cfg.ssh_port.unwrap_or(22);
@@ -426,16 +425,39 @@ impl Target {
             }
             None => (crate::DEFAULT_PORT, Vec::new()),
         };
+        let tokens = config::PathTokens {
+            home: home.unwrap_or(Path::new("")), host: &host, alias, user: &user, local: &local, port,
+            key_alias: cfg.host_key_alias.as_deref(), jump: cfg.proxy_jump.as_deref(),
+        };
+        let expand = |f: &str| tokens.expand(f).map_err(|e| ConfigError(e.to_string()));
+        let identity_files = cfg.identity_files.iter().map(|f| expand(f)).collect::<Result<_, _>>()?;
+        let https_ca_file = cfg.https_ca_file.as_deref().map(expand).transpose()?;
+        let known_hosts_file = cfg.user_known_hosts_file.as_deref().map(expand).transpose()?;
+        let global = cfg.global_known_hosts_files.clone().unwrap_or_else(|| vec![GLOBAL_KNOWN_HOSTS.to_string()]);
+        let mut known_hosts_read_also = cfg.more_known_hosts_files.iter().filter(|f| !f.eq_ignore_ascii_case("none"))
+            .map(|f| expand(f)).collect::<Result<Vec<_>, _>>()?;
+        let extra_user_files = known_hosts_read_also.len();
+        for name in global.iter().filter(|f| !f.eq_ignore_ascii_case("none")) {
+            known_hosts_read_also.push(expand(name)?);
+        }
+        let certificate_files = cfg.certificate_files.iter().map(|f| expand(f)).collect::<Result<_, _>>()?;
+        let agent_path = |v: &str| match v.strip_prefix('$').filter(|v| !v.starts_with('{')) {
+            Some(var) => std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+                .ok_or_else(|| ConfigError(format!("missing agent variable {var}"))),
+            None => expand(v),
+        };
+        let forward_agent_socket = cfg.forward_agent_socket.as_deref().map(agent_path).transpose()?;
+        let identity_agent = match cfg.identity_agent.as_deref() {
+            None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") => None,
+            Some(v) if v.eq_ignore_ascii_case("none") => Some(None),
+            Some(v) => Some(Some(agent_path(v)?)),
+        };
         let host_key_policy = host_key_policy(cfg.strict_host_key_checking.as_deref());
         let sharing = match home {
-            Some(h) => control::sharing(
+            Some(_) => control::sharing_with(
                 [cfg.control_master.as_deref(), cfg.control_path.as_deref(), cfg.control_persist.as_deref()],
-                h,
-                &host,
-                port,
-                &user,
-                &local,
-            )?,
+                &tokens,
+            ).map_err(|e| ConfigError(e.to_string()))?,
             None => control::Sharing::default(),
         };
         let family = match cfg.address_family.as_deref() {
@@ -462,11 +484,12 @@ impl Target {
             proxy_jump: cfg.proxy_jump,
             request_tty: cfg.request_tty,
             needs_proxy: cfg.needs_proxy,
-            keystroke_interval: config::keystroke_interval(cfg.obscure_keystrokes.as_deref())?,
+            keystroke_interval: config::keystroke_interval(cfg.obscure_keystrokes.as_deref()).map_err(|e| ConfigError(e.to_string()))?,
             batch_mode: cfg.batch_mode.unwrap_or(false),
             host_key_policy,
             known_hosts_file,
             known_hosts_read_also,
+            extra_user_files,
             hash_known_hosts: cfg.hash_known_hosts.unwrap_or(false),
             known_hosts_command: cfg.known_hosts_command,
             known_hosts_extra: None,
@@ -480,11 +503,12 @@ impl Target {
             tunnel_units: crate::tunnel::parse_units(cfg.tunnel_device.as_deref().unwrap_or("any:any"))?,
             password_authentication: cfg.password_authentication.unwrap_or(true),
             password_prompts: cfg.password_prompts.unwrap_or(3),
+            x11_trusted: cfg.forward_x11_trusted.unwrap_or(false),
             forward_x11: cfg.forward_x11.unwrap_or(false).then_some(cfg.forward_x11_trusted.unwrap_or(false)),
             // 0 is no timeout (as in ssh), which `parse_time_secs` does not return.
             x11_timeout: cfg.forward_x11_timeout.as_deref().and_then(|t| if t.trim().trim_end_matches(['s', 'S']) == "0" { Some(0) } else { control::parse_time_secs(t) }).unwrap_or(1200),
             xauth: cfg.xauth_location.clone().unwrap_or_else(|| "xauth".into()),
-            clear_all_forwardings: cfg.clear_all_forwardings.unwrap_or(false),
+            clear_all_forwardings: cfg.clear_all_forwardings.unwrap_or(sources.stdio),
             escape_char: parse_escape(cfg.escape_char.as_deref())?,
             escape_commandline: cfg.escape_commandline.unwrap_or(true),
             family,
@@ -502,7 +526,7 @@ impl Target {
             server_alive: cfg
                 .server_alive_interval
                 .filter(|&s| s > 0)
-                .map(|s| (std::time::Duration::from_secs(s), cfg.server_alive_count_max.unwrap_or(3).max(1))),
+                .map(|s| (std::time::Duration::from_secs(s), cfg.server_alive_count_max.unwrap_or(3))),
             sharing,
             predict: cfg.predictive_echo.as_deref().map(predict::parse_mode).unwrap_or_default(),
             compression: cfg.compression.unwrap_or(false),
@@ -510,6 +534,8 @@ impl Target {
             sources: sources.clone(),
             alias: alias.to_string(),
             proxy_command: cfg.proxy_command,
+            https_path,
+            https_ca_file,
             send_env: cfg.send_env,
             set_env: cfg.set_env.iter().filter_map(|e| e.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             remote_command: cfg.remote_command,
@@ -760,6 +786,21 @@ async fn open(target: &Target, opts: &ConnectOptions, tls: &HashMap<u16, rustls:
 }
 
 async fn open_any(target: &Target, opts: &ConnectOptions, tls: &HashMap<u16, rustls::ClientConfig>, rejected: &Rejection, via: Option<&Conn>) -> Result<Conn> {
+    if let Some(path) = &target.https_path {
+        if via.is_some() { bail!("HTTPS through a jump host is unsupported"); }
+        let attempt = async {
+            let (stream, addr, version) = transport::https::connect(
+                &target.host, target.port, path, target.https_ca_file.as_deref(),
+                opts.transport, target.family, &target.bind,
+            ).await?;
+            let mut conn = transport::connect_stream(stream, tls[&target.port].clone(), addr).await?;
+            conn.set_http_transport(version);
+            tracing::info!("connected through {version} to {}:{}", target.host, target.port);
+            Ok(conn)
+        };
+        return tokio::time::timeout(target.connect_timeout.unwrap_or(JUMP_HANDSHAKE_TIMEOUT), attempt)
+            .await.context("HTTPS tunnel timed out")?;
+    }
     if let (Some(command), None) = (&target.proxy_command, via) {
         // TLS + yamux over the command's stdin and stdout (like `ssh -W` or nc).
         let line = target.expand_tokens(command)?;
@@ -1359,6 +1400,32 @@ pub async fn pair(target: &Target, opts: &ConnectOptions, code: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_urls_and_config() {
+        let t = Target::parse_with("https://alice@site.example/a/b", None, None, false).unwrap();
+        assert_eq!((t.user.as_str(), t.host.as_str(), t.port), ("alice", "site.example", 443));
+        assert_eq!(t.https_path.as_deref(), Some("/a/b"));
+        assert!(t.alt_ports.is_empty());
+        let t = Target::parse_with("https://[::1]:8443/qsh", None, None, true).unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("::1", 8443));
+        for bad in ["https://", "https://box", "https://box/", "https://box/../a", "https://box/a?query",
+            "https://box/a#b", "https://box/abc%2Fdef", "https://box/a//b", "https://box/path\nextra"] {
+            assert!(Target::parse_with(bad, None, None, false).is_err(), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = config::Sources {
+            overrides: vec!["HTTPSPath /qshdpath".into(), "HTTPSCAFile ~/ca.pem".into()],
+            ssh_config: Some("none".into()), ..Default::default()
+        };
+        let resolve = |s: &config::Sources| Target::resolve_with("box", None, Some(dir.path()), s);
+        let t = resolve(&sources).unwrap();
+        assert_eq!(t.port, 443);
+        assert_eq!(t.https_path.as_deref(), Some("/qshdpath"));
+        assert_eq!(t.https_ca_file, Some(dir.path().join("ca.pem")));
+        sources.overrides.push("ProxyJump hop".into());
+        assert!(resolve(&sources).is_err());
+    }
 
     #[test]
     fn strict_host_key_checking_values() {

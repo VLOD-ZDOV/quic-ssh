@@ -191,6 +191,7 @@ pub fn options_from_flags(text: &str) -> Result<Vec<String>> {
     use super::forward::Forward;
     let mut out = Vec::new();
     let mut it = words(text)?.into_iter();
+    let mut tty = None;
     while let Some(word) = it.next() {
         let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty()) else { bail!("{word:?}: expected an option such as -L") };
         for (i, c) in flags.char_indices() {
@@ -221,13 +222,14 @@ pub fn options_from_flags(text: &str) -> Result<Vec<String>> {
                 'x' => out.push("ForwardX11 no".into()),
                 'C' => out.push("Compression yes".into()),
                 'N' => out.push("SessionType none".into()),
-                'T' => out.push("RequestTTY no".into()),
-                't' => out.push("RequestTTY yes".into()),
+                'T' => tty = Some("no"),
+                't' => tty = Some(if tty == Some("yes") { "force" } else { "yes" }),
                 'p' | 'l' | 'i' => bail!("-{c}: use the port, user or key file field"),
                 _ => bail!("-{c} cannot be saved here; -o Keyword=value sets any option"),
             }
         }
     }
+    if let Some(tty) = tty { out.push(format!("RequestTTY {tty}")); }
     Ok(out)
 }
 
@@ -283,7 +285,8 @@ pub fn from_args(name: &str, dest: &str, a: &super::cli::SshArgs) -> Result<(Sav
         (a.compress, "Compression yes"),
         (a.no_command, "SessionType none"),
         (a.no_tty, "RequestTTY no"),
-        (a.tty > 0, "RequestTTY yes"),
+        (a.tty == 1, "RequestTTY yes"),
+        (a.tty >= 2, "RequestTTY force"),
         (a.ipv4, "AddressFamily inet"),
         (a.ipv6, "AddressFamily inet6"),
         (a.stdin_null, "StdinNull yes"),
@@ -291,7 +294,10 @@ pub fn from_args(name: &str, dest: &str, a: &super::cli::SshArgs) -> Result<(Sav
     ];
     options.extend(flags.iter().filter(|(on, _)| *on).map(|(_, line)| line.to_string()));
     options.extend(a.escape_char.as_ref().map(|e| format!("EscapeChar {e}")));
-    options.extend(a.options.iter().cloned());
+    options.extend(a.options.iter().filter(|o| {
+        let key = o.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+        !matches!(key.as_str(), "hostname" | "user" | "port")
+    }).cloned());
     let mut left_out = Vec::new();
     if !a.command.is_empty() {
         left_out.push(format!("the command {:?}", a.command.join(" ")));
@@ -308,8 +314,8 @@ pub fn from_args(name: &str, dest: &str, a: &super::cli::SshArgs) -> Result<(Sav
     let saved = Saved {
         name: name.to_string(),
         host: host.to_string(),
-        user: user.or_else(|| a.login.clone()),
-        port,
+        user: a.login.clone().or(user),
+        port: a.port.or(port),
         identity: a.identities.first().map(|i| i.display().to_string()),
         options,
     };
@@ -342,6 +348,7 @@ pub fn flags_from_options(options: &[String]) -> String {
             ("sessiontype", "none") => "-N".into(),
             ("requesttty", "no") => "-T".into(),
             ("requesttty", "yes") => "-t".into(),
+            ("requesttty", "force") => "-tt".into(),
             // A value saved in quotes as one word: they go, `quote` adds its
             // own. Several quoted words (`SendEnv "A" "B"`) stay as they are.
             _ => {
