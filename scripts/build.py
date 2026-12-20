@@ -110,6 +110,7 @@ FILES = {
     "src/server/x11.rs": ["x11"],
     "src/tls.rs": [],
     "src/totp.rs": [],
+    "src/transport/https.rs": [],
     "src/transport/mod.rs": [],
     "src/transport/quic.rs": [],
     "src/transport/shared.rs": ["sharing"],

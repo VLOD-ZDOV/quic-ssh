@@ -1,0 +1,4 @@
+# RustSec's recommended workaround for curve25519-dalek 4.1.3 on nightly.
+# Apply it to x86_64 builds from this checkout, including release builds.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg', 'curve25519_dalek_backend="serial"']

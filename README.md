@@ -115,6 +115,8 @@ Termux sends taps as mouse clicks, so `qsh ui` works by touch: tap a host to sel
 
 You need a recent stable Rust toolchain. No C libraries are required.
 
+Build from the repository root so Cargo picks up `.cargo/config.toml`. On x86_64 it selects the serial backend for curve25519-dalek 4.1.3 following [RustSec guidance](https://rustsec.org/advisories/RUSTSEC-2026-0620.html). Custom RUSTFLAGS can override that setting. With cargo-audit installed, run `scripts/audit.sh` to check the compiled backend and dependencies. Plain `cargo audit` reports the advisory by version alone.
+
 For PAM in qshd (`use_pam`, Linux), build with `cargo build --release --features pam`; that needs libpam's development files (`libpam0g-dev` on Debian and Ubuntu, `pam-devel` on Fedora). The release binaries are static and have no PAM.
 
 ```sh

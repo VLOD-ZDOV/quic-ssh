@@ -115,6 +115,8 @@ Termux передаёт касания как клики мышью, поэто�
 
 Нужен актуальный stable Rust. Сторонние C-библиотеки не нужны.
 
+Собирайте из корня репозитория, чтобы Cargo прочитал `.cargo/config.toml`. На x86_64 он выбирает режим serial для curve25519-dalek 4.1.3 по [рекомендации RustSec](https://rustsec.org/advisories/RUSTSEC-2026-0620.html). Собственные RUSTFLAGS могут переопределить этот выбор. Для проверки фактического режима и зависимостей установите cargo-audit и выполните `scripts/audit.sh`. Обычный `cargo audit` сообщает об этой проблеме по номеру версии.
+
 Для PAM в qshd (`use_pam`, Linux) собери с `cargo build --release --features pam`; для этого нужны файлы разработки libpam (`libpam0g-dev` в Debian и Ubuntu, `pam-devel` в Fedora). Бинарники релизов статические, PAM в них нет.
 
 ```sh
