@@ -746,4 +746,4 @@ python3 bench/bench.py            # бенчмарк против OpenSSH
 
 ## Лицензия
 
-[GPL-3.0](LICENSE)
+[GPL-3.0 + NO ANTHROPIC (NA-1.3)](LICENSE)
