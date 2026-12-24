@@ -815,4 +815,4 @@ To cut a release, push a `vX.Y.Z` tag. GitHub Actions builds static binaries and
 
 ## License
 
-[GPL-3.0 + NO ANTHROPIC (NA-1.3)](LICENSE)
+[GPL-3.0](LICENSE)
