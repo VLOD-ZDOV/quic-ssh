@@ -260,9 +260,23 @@ async fn open_direct_local(conn: &Conn, path: &str) -> Result<(SendHalf, RecvHal
     Ok((send, recv))
 }
 
+/// Leave a few QUIC/yamux stream slots free for keepalive pings and control
+/// requests so a burst of 512+ forwards never starves liveness checks.
+const MAX_FORWARD_STREAMS: usize = 504;
+/// Maximum concurrent local UDP forwarding flows per `-L udp://...` listener.
+const MAX_LOCAL_UDP_FLOWS: usize = 256;
+
 /// Serves one local connection of a `-L`/`-D` forward through the server.
-async fn serve_local<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(conn: Arc<Conn>, dest: Dest, mut sock: S, peer: String, _busy: crate::transport::Busy) {
+async fn serve_local<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    conn: Arc<Conn>,
+    dest: Dest,
+    mut sock: S,
+    peer: String,
+    _busy: crate::transport::Busy,
+    slots: Arc<tokio::sync::Semaphore>,
+) {
     debug!("forward from {peer} opened");
+    let Ok(_slot) = slots.acquire_owned().await else { return };
     let result = match &dest {
         Dest::Tcp { host, port } => match open_direct(&conn, host, *port).await {
             Ok((send, recv)) => bridge_stream(sock, send, recv).await,
@@ -506,6 +520,8 @@ pub struct Forwarder {
     x11_request: Mutex<Option<(SendHalf, RecvHalf)>>,
     /// Forwarded connections open now.
     activity: Arc<crate::transport::Activity>,
+    /// Bounds concurrent local forwarded streams so keepalive pings always have a slot.
+    forward_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for Forwarder {
@@ -536,6 +552,7 @@ impl Forwarder {
             agent_request: Mutex::default(),
             x11_request: Mutex::default(),
             activity: Arc::default(),
+            forward_slots: Arc::new(tokio::sync::Semaphore::new(MAX_FORWARD_STREAMS)),
         })
     }
 
@@ -696,6 +713,9 @@ impl Forwarder {
                                             crate::transport::send_udp_datagram(&conn, flow_id, &buf[..n]);
                                             continue;
                                         }
+                                        if peers.lock().unwrap().len() >= MAX_LOCAL_UDP_FLOWS {
+                                            continue;
+                                        }
                                         let flow_id = loop {
                                             let id = next_flow.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
                                             if id != 0 {
@@ -753,7 +773,7 @@ impl Forwarder {
             }
             (Proto::Tcp, Listen::Tcp { bind, port }) => {
                 for listener in bind_local(bind.as_deref(), *port, self.gateway).await? {
-                    let (conns, dest, activity) = (self.connections(), fwd.dest.clone(), self.activity.clone());
+                    let (conns, dest, activity, slots) = (self.connections(), fwd.dest.clone(), self.activity.clone(), self.forward_slots.clone());
                     tasks.push(
                         tokio::spawn(async move {
                             loop {
@@ -762,7 +782,7 @@ impl Forwarder {
                                         let _ = tcp.set_nodelay(true);
                                         let busy = activity.hold();
                                         let conn = conns.borrow().clone();
-                                        tokio::spawn(serve_local(conn, dest.clone(), tcp, peer.to_string(), busy));
+                                        tokio::spawn(serve_local(conn, dest.clone(), tcp, peer.to_string(), busy, slots.clone()));
                                     }
                                     Err(e) => crate::transport::accept_failed(&e).await,
                                 }
@@ -776,14 +796,14 @@ impl Forwarder {
             (Proto::Tcp, Listen::Unix(path)) => {
                 let (listener, file) = bind_local_unix(path)?;
                 socket = Some(file);
-                let (conns, dest, path, activity) = (self.connections(), fwd.dest.clone(), path.clone(), self.activity.clone());
+                let (conns, dest, path, activity, slots) = (self.connections(), fwd.dest.clone(), path.clone(), self.activity.clone(), self.forward_slots.clone());
                 tasks.push(
                     tokio::spawn(async move {
                         loop {
                             match listener.accept().await {
                                 Ok((sock, _)) => {
                                     let conn = conns.borrow().clone();
-                                    drop(tokio::spawn(serve_local(conn, dest.clone(), sock, path.clone(), activity.hold())));
+                                    drop(tokio::spawn(serve_local(conn, dest.clone(), sock, path.clone(), activity.hold(), slots.clone())));
                                 }
                                 Err(e) => crate::transport::accept_failed(&e).await,
                             }

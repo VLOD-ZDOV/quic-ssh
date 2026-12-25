@@ -49,6 +49,7 @@ fn provider_for(post_quantum_only: bool) -> Arc<CryptoProvider> {
         rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 1,
         _ => 2,
     });
+    provider.kx_groups.retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
     provider.kx_groups.insert(0, crate::pq::X25519_MLKEM768);
     Arc::new(provider)
 }

@@ -77,7 +77,19 @@ pub fn validate(line: &str) -> Result<()> {
 }
 
 fn uses_key(argv: &[String]) -> bool {
-    argv.iter().skip(1).any(|a| a.contains("%f") || a.contains("%k") || a.contains("%t"))
+    argv.iter().skip(1).any(|a| {
+        let mut chars = a.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('f' | 'k' | 't') => return true,
+                    Some('%') | Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        false
+    })
 }
 
 /// Resolves the program (symlinks too) and checks that it and every
@@ -213,9 +225,14 @@ impl<'a> KeysCommand<'a> {
         }
         let started = std::time::Instant::now();
         let ran = self.run(self.per_key.then_some(key)).await;
-        LAST_RUN_MS.store(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
         let entries = match ran {
-            Ok(e) => e,
+            Ok(e) => {
+                // Only record normal runs (capped at 2 s) so a timed-out command
+                // does not make Mimic stall unknown users for 10 s per key.
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(2000).min(2000);
+                LAST_RUN_MS.store(ms, Ordering::Relaxed);
+                e
+            }
             Err(e) => {
                 warn!("authorized_keys_command for {}: {e:#}", self.user.name);
                 Vec::new()
@@ -305,6 +322,8 @@ mod tests {
         assert!(validate("/usr/bin/keys %x").is_err(), "unknown token");
         assert!(uses_key(&split("/x %u %k")));
         assert!(!uses_key(&split("/x %u")));
+        assert!(!uses_key(&split("/x %%f %%k %%t")));
+        assert!(uses_key(&split("/x %%%f")));
     }
 
     #[test]

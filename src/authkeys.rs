@@ -113,7 +113,7 @@ fn parse_options(text: &str) -> Result<Vec<(String, Option<String>)>> {
             let mut v = String::new();
             loop {
                 match chars.next() {
-                    Some('\\') if chars.peek() == Some(&'"') => v.push(chars.next().unwrap()),
+                    Some('\\') if matches!(chars.peek(), Some('"' | '\\')) => v.push(chars.next().unwrap()),
                     Some('"') => break,
                     Some(c) => v.push(c),
                     None => bail!("unterminated value of option {name}"),

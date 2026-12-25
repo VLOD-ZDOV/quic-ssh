@@ -170,6 +170,15 @@ pub async fn forward(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<Conn>, cf
             })
         })
         .collect();
+    struct AbortAll(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortAll {
+        fn drop(&mut self) {
+            for a in &self.0 {
+                a.abort();
+            }
+        }
+    }
+    let _acceptors = AbortAll(acceptors);
     let mut probe = [0u8; 1];
     // max_connections does not count these: a limit of their own.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_X11_CONNECTIONS));
@@ -199,9 +208,7 @@ pub async fn forward(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<Conn>, cf
             _ = recv.read(&mut probe) => break,
         }
     }
-    for a in acceptors {
-        a.abort();
-    }
+    drop(_acceptors);
     Ok(())
 }
 

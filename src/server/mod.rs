@@ -420,8 +420,18 @@ pub async fn serve(listener: Listener, cfg: ServerConfig, host: &Identity, reloa
     let limit = Arc::new(Semaphore::new(cfg.max_connections));
     let startups = Startups::new(cfg.max_startups, cfg.max_startups_per_ip);
     let sessions = Arc::new(persist::Sessions::new(Duration::from_secs(cfg.session_timeout)));
+    let mut exempt = cfg.per_source_penalty_exempt_list.clone();
+    // Behind an HTTP reverse proxy every client arrives from loopback; banning
+    // loopback on one bad probe would lock out all users.
+    if cfg.http_path.is_some() {
+        for lo in ["127.0.0.1", "::1"] {
+            if !exempt.iter().any(|e| e == lo) {
+                exempt.push(lo.into());
+            }
+        }
+    }
     let penalties = penalty::Penalties::new(crate::config::Penalties {
-        exempt: cfg.per_source_penalty_exempt_list.clone(),
+        exempt,
         ..cfg.per_source_penalties.clone()
     });
     let state = Arc::new(State {
@@ -1568,22 +1578,48 @@ async fn direct_udp(
         Ok(s) => Arc::new(s),
         Err(e) => return write_msg(&mut send, &Reply::Err(format!("udp connect {host}:{port}: {e:#}"))).await,
     };
-    udp_flows.lock().unwrap().insert(flow_id, crate::transport::UdpSink::Connected(sock.clone()));
+    let insert_err = {
+        let mut flows = udp_flows.lock().unwrap();
+        if flows.len() >= MAX_UDP_FLOWS {
+            Some("too many active UDP flows")
+        } else if let std::collections::hash_map::Entry::Vacant(e) = flows.entry(flow_id) {
+            e.insert(crate::transport::UdpSink::Connected(sock.clone()));
+            None
+        } else {
+            Some("duplicate UDP flow id")
+        }
+    };
+    if let Some(msg) = insert_err {
+        return write_msg(&mut send, &Reply::Err(msg.into())).await;
+    }
+    struct FlowCleanup {
+        flows: crate::transport::UdpFlows,
+        flow_id: u32,
+        reader: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for FlowCleanup {
+        fn drop(&mut self) {
+            if let Some(r) = self.reader.take() {
+                r.abort();
+            }
+            self.flows.lock().unwrap().remove(&self.flow_id);
+        }
+    }
+    let mut cleanup = FlowCleanup { flows: udp_flows.clone(), flow_id, reader: None };
     write_msg(&mut send, &Reply::Ok).await?;
 
-    let reader = tokio::spawn(async move {
+    cleanup.reader = Some(tokio::spawn(async move {
         let mut buf = vec![0u8; UDP_BUF_SIZE];
         while let Ok(n) = sock.recv(&mut buf).await {
             crate::transport::send_udp_datagram(&conn, flow_id, &buf[..n]);
         }
-    });
+    }));
     let mut probe = [0u8; 1];
     tokio::select! {
         _ = recv.read(&mut probe) => {}
         _ = closed.wait_for(|c| *c) => {}
     }
-    reader.abort();
-    udp_flows.lock().unwrap().remove(&flow_id);
+    drop(cleanup);
     Ok(())
 }
 
@@ -1662,6 +1698,16 @@ async fn remote_udp_forward(
         })
         .collect();
 
+    struct AbortAll(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortAll {
+        fn drop(&mut self) {
+            for t in &self.0 {
+                t.abort();
+            }
+        }
+    }
+    let _tasks = AbortAll(tasks);
+
     type Peers = Arc<std::sync::Mutex<HashMap<(usize, SocketAddr), (u32, Arc<AtomicU64>)>>>;
     let peers: Peers = Arc::default();
     let epoch = tokio::time::Instant::now();
@@ -1718,9 +1764,7 @@ async fn remote_udp_forward(
             _ = closed.wait_for(|c| *c) => break,
         }
     }
-    for t in tasks {
-        t.abort();
-    }
+    drop(_tasks);
     let drained: Vec<_> = peers.lock().unwrap().drain().map(|(_, (id, _))| id).collect();
     let mut flows = udp_flows.lock().unwrap();
     for id in drained {

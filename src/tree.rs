@@ -193,7 +193,7 @@ impl<R> MetaLimit<R> {
             b'L' | b'K' | b'x' | b'g' if size > MAX_META => return refuse(format!("refusing an archive header entry of {size} bytes")),
             _ => {}
         }
-        self.pax = (kind == b'x').then(Vec::new);
+        self.pax = matches!(kind, b'x' | b'g').then(Vec::new);
         self.data = size;
         // Padding up to the next 512 bytes (no overflow for absurd sizes).
         self.pad = (512 - size % 512) % 512;
@@ -597,11 +597,13 @@ mod meta_tests {
             format!("{len}{body}")
         };
         let pax = record("size", "1024");
-        let mut data = header(b'x', "pax", pax.len() as u64).as_bytes().to_vec();
-        data.extend_from_slice(pax.as_bytes());
-        data.resize(data.len().div_ceil(512) * 512, 0);
-        data.extend_from_slice(header(b'0', "file", 0).as_bytes());
-        assert!(io::copy(&mut MetaLimit::new(data.as_slice()), &mut io::sink()).is_err());
+        for kind in [b'x', b'g'] {
+            let mut data = header(kind, "pax", pax.len() as u64).as_bytes().to_vec();
+            data.extend_from_slice(pax.as_bytes());
+            data.resize(data.len().div_ceil(512) * 512, 0);
+            data.extend_from_slice(header(b'0', "file", 0).as_bytes());
+            assert!(io::copy(&mut MetaLimit::new(data.as_slice()), &mut io::sink()).is_err());
+        }
 
         // tar reads 0 for each of these, then a header where we would see data.
         for field in [[0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], *b"0\x0077777777\0\0"] {

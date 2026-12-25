@@ -66,8 +66,8 @@ pub fn spawn_udp_demux(conn: &Arc<Conn>, flows: &UdpFlows) -> Option<tokio::task
 /// Packets larger than the connection's datagram MTU are dropped.
 pub fn send_udp_datagram(conn: &Conn, flow_id: u32, payload: &[u8]) {
     let Some(max) = conn.max_datagram_size() else { return };
-    if 4 + payload.len() > max {
-        tracing::debug!("dropping oversized UDP datagram ({} > {} bytes)", 4 + payload.len(), max);
+    if 4usize.saturating_add(payload.len()) > max {
+        tracing::debug!("dropping oversized UDP datagram ({} > {} bytes)", 4usize.saturating_add(payload.len()), max);
         return;
     }
     let _ = conn.send_datagram(crate::proto::pack_udp_datagram(flow_id, payload));

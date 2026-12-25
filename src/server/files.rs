@@ -260,8 +260,8 @@ pub async fn upload_tree(mut send: SendHalf, recv: RecvHalf, user: &User, path: 
     drop(stdin);
     let status = child.wait().await?;
     let reply = if status.success() {
-        // Only the rest of the trailer can be left; let the client finish sending it.
-        let _ = tokio::io::copy(&mut recv, &mut tokio::io::sink()).await;
+        // Only the rest of the tar trailer can be left; cap the drain so a peer cannot stall a slot.
+        let _ = tokio::io::copy(&mut (&mut recv).take(64 * 1024), &mut tokio::io::sink()).await;
         Reply::Ok
     } else {
         Reply::Err(failure(&mut child, status).await)

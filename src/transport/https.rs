@@ -71,6 +71,13 @@ const PACKET_UP_CHUNK: usize = 32 * 1024;
 const MAX_PACKET_UP_CHUNK: usize = 64 * 1024;
 /// Maximum concurrent `packet-up` sessions tracked by one `Backend`.
 const MAX_PACKET_SESSIONS: usize = 128;
+/// Maximum concurrent `packet-up` POST chunk readers across all proxy connections.
+const MAX_PACKET_CHUNKS: usize = 128;
+/// Maximum time to wait for HTTP/2 or HTTP/3 send flow-control capacity before
+/// tearing down a stalled tunnel stream.
+const FLOW_TIMEOUT: Duration = Duration::from_secs(30);
+/// Brief grace period for the opposite direction to flush final bytes on clean EOF.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum out-of-order `packet-up` chunks buffered per session.
 const MAX_REORDER_CHUNKS: usize = 32;
 /// Maximum out-of-order `packet-up` bytes buffered per session.
@@ -210,6 +217,7 @@ impl Backend {
         // One proxy connection can carry many independent logins. Bound the
         // HTTP work before handing each stream to qshd's normal admission limits.
         let slots = Arc::new(tokio::sync::Semaphore::new(64));
+        let chunk_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PACKET_CHUNKS));
         let task = tokio::spawn(async move {
             loop {
                 let Ok(permit) = slots.clone().acquire_owned().await else {
@@ -222,11 +230,16 @@ impl Backend {
                         continue;
                     }
                 };
-                let (path, tx, tls, sessions) =
-                    (path.clone(), tx.clone(), tls.clone(), sessions.clone());
+                let (path, tx, tls, sessions, chunk_slots) = (
+                    path.clone(),
+                    tx.clone(),
+                    tls.clone(),
+                    sessions.clone(),
+                    chunk_slots.clone(),
+                );
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = serve(socket, peer, &path, tls, tx, sessions).await {
+                    if let Err(e) = serve(socket, peer, &path, tls, tx, sessions, chunk_slots).await {
                         tracing::debug!("h2c proxy connection ended: {e:#}");
                     }
                 });
@@ -310,6 +323,7 @@ async fn serve(
     tls: Arc<rustls::ServerConfig>,
     tx: mpsc::Sender<Incoming>,
     sessions: PacketSessions,
+    chunk_slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let local = socket.local_addr()?.ip();
@@ -362,7 +376,7 @@ async fn serve(
                 };
                 let (up_tx, up_rx) = mpsc::channel::<(u64, Bytes)>(MAX_REORDER_CHUNKS);
                 let inserted = {
-                    let mut map = sessions.lock().unwrap();
+                    let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
                     if map.contains_key(&id) {
                         Err(StatusCode::CONFLICT)
                     } else if map.len() >= MAX_PACKET_SESSIONS {
@@ -382,22 +396,27 @@ async fn serve(
                     .header("x-accel-buffering", "no")
                     .body(())?;
                 let Ok(send) = response.send_response(ok, false) else {
-                    sessions.lock().unwrap().remove(&id);
+                    sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     continue;
                 };
                 let guard = SessionGuard { sessions: sessions.clone(), id };
-                let stream = packet_up_server_pipe(send, up_rx, guard);
+                let stream = packet_up_server_pipe(send, up_rx, guard, FLOW_TIMEOUT);
                 slot.send(Incoming::Http(stream, peer, tls.clone(), local));
             }
             Some(Route::PacketUp(id, seq)) => {
-                let sender = sessions.lock().unwrap().get(id).cloned();
+                let sender = sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
                 let Some(sender) = sender else {
                     let _ = response.send_response(Response::builder().status(404).body(())?, true);
                     continue;
                 };
+                let Ok(chunk_permit) = chunk_slots.clone().try_acquire_owned() else {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
+                    continue;
+                };
                 let body = req.into_body();
                 tokio::spawn(async move {
-                    serve_packet_up_chunk(body, response, sender, seq).await;
+                    let _permit = chunk_permit;
+                    serve_packet_up_chunk(body, response, sender, seq, HANDSHAKE_TIMEOUT).await;
                 });
             }
         }
@@ -405,33 +424,94 @@ async fn serve(
     Ok(())
 }
 
-/// Reads one `packet-up` `POST` body (up to [`MAX_PACKET_UP_CHUNK`]) and feeds
-/// it to the session's ordered reassembler, replying `200`, `413`, `404`, or `503`.
+/// Sends `data` on an HTTP/2 `SendStream` respecting flow control, bounded by
+/// `limit` per capacity wait so a peer with `INITIAL_WINDOW_SIZE = 0` cannot
+/// stall the task forever.
+async fn send_h2_bytes(
+    send: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+    eof: bool,
+    limit: Duration,
+) -> Result<()> {
+    if data.is_empty() {
+        if eof {
+            send.send_data(Bytes::new(), true)?;
+        }
+        return Ok(());
+    }
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let cap = tokio::time::timeout(
+            limit,
+            futures::future::poll_fn(|cx| send.poll_capacity(cx)),
+        )
+        .await
+        .context("HTTP/2 flow control stalled")?
+        .context("HTTP/2 closed")??;
+        if cap > 0 {
+            let piece = data.split_to(cap.min(data.len()));
+            let last = eof && data.is_empty();
+            send.send_data(piece, last)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs both directions of a bidirectional pipe; on clean EOF of one side,
+/// gives the opposite side up to [`DRAIN_TIMEOUT`] to flush final bytes before
+/// stopping, while an error ends both immediately.
+async fn run_duplex_pipe(
+    a: impl std::future::Future<Output = Result<()>>,
+    b: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(a, b);
+    tokio::select! {
+        r = &mut a => {
+            r?;
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, b).await;
+            Ok(())
+        }
+        r = &mut b => {
+            r?;
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, a).await;
+            Ok(())
+        }
+    }
+}
+
+/// Reads one `packet-up` `POST` body (up to [`MAX_PACKET_UP_CHUNK`]) within
+/// `read_timeout` and feeds it to the session's ordered reassembler, replying
+/// `200`, `408`, `413`, `404`, or `503`.
 async fn serve_packet_up_chunk(
     mut recv: h2::RecvStream,
     mut response: h2::server::SendResponse<Bytes>,
     sender: mpsc::Sender<(u64, Bytes)>,
     seq: u64,
+    read_timeout: Duration,
 ) {
     let mut buf = BytesMut::new();
-    while let Some(chunk) = recv.data().await {
-        let Ok(data) = chunk else {
-            return;
-        };
-        if buf.len() + data.len() > MAX_PACKET_UP_CHUNK {
-            let _ = response.send_response(
-                Response::builder().status(StatusCode::PAYLOAD_TOO_LARGE).body(()).unwrap(),
-                true,
-            );
-            return;
+    let read_body = async {
+        while let Some(chunk) = recv.data().await {
+            let Ok(data) = chunk else {
+                return Err(None);
+            };
+            if buf.len() + data.len() > MAX_PACKET_UP_CHUNK {
+                return Err(Some(StatusCode::PAYLOAD_TOO_LARGE));
+            }
+            buf.extend_from_slice(&data);
+            let _ = recv.flow_control().release_capacity(data.len());
         }
-        buf.extend_from_slice(&data);
-        let _ = recv.flow_control().release_capacity(data.len());
-    }
-    let status = match tokio::time::timeout(HANDSHAKE_TIMEOUT, sender.send((seq, buf.freeze()))).await {
-        Ok(Ok(())) => StatusCode::OK,
-        Ok(Err(_)) => StatusCode::NOT_FOUND,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+        Ok(())
+    };
+    let status = match tokio::time::timeout(read_timeout, read_body).await {
+        Ok(Ok(())) => match tokio::time::timeout(read_timeout, sender.send((seq, buf.freeze()))).await {
+            Ok(Ok(())) => StatusCode::OK,
+            Ok(Err(_)) => StatusCode::NOT_FOUND,
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+        },
+        Ok(Err(Some(code))) => code,
+        Ok(Err(None)) => return,
+        Err(_) => StatusCode::REQUEST_TIMEOUT,
     };
     if let Ok(resp) = Response::builder()
         .status(status)
@@ -448,6 +528,7 @@ fn packet_up_server_pipe(
     mut send: h2::SendStream<Bytes>,
     mut up_rx: mpsc::Receiver<(u64, Bytes)>,
     guard: SessionGuard,
+    flow_timeout: Duration,
 ) -> DuplexStream {
     let (io, pipe) = tokio::io::duplex(BUFFER);
     tokio::spawn(async move {
@@ -458,19 +539,10 @@ fn packet_up_server_pipe(
             loop {
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
-                    send.send_data(Bytes::new(), true)?;
+                    send_h2_bytes(&mut send, Bytes::new(), true, flow_timeout).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
-                let mut data = Bytes::copy_from_slice(&buf[..n]);
-                while !data.is_empty() {
-                    send.reserve_capacity(data.len());
-                    let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
-                        .await
-                        .context("HTTP/2 GET closed")??;
-                    if cap > 0 {
-                        send.send_data(data.split_to(cap.min(data.len())), false)?;
-                    }
-                }
+                send_h2_bytes(&mut send, Bytes::copy_from_slice(&buf[..n]), false, flow_timeout).await?;
             }
         };
         let upload = async {
@@ -512,7 +584,7 @@ fn packet_up_server_pipe(
             }
             Ok::<_, anyhow::Error>(())
         };
-        if let Err(e) = tokio::select! { r = download => r, r = upload => r } {
+        if let Err(e) = run_duplex_pipe(download, upload).await {
             tracing::debug!("packet-up session ended: {e:#}");
         }
     });
@@ -624,19 +696,10 @@ fn h2_pipe(
             loop {
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
-                    send.send_data(Bytes::new(), true)?;
+                    send_h2_bytes(&mut send, Bytes::new(), true, FLOW_TIMEOUT).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
-                let mut data = Bytes::copy_from_slice(&buf[..n]);
-                while !data.is_empty() {
-                    send.reserve_capacity(data.len());
-                    let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
-                        .await
-                        .context("HTTP/2 closed")??;
-                    if cap > 0 {
-                        send.send_data(data.split_to(cap.min(data.len())), false)?;
-                    }
-                }
+                send_h2_bytes(&mut send, Bytes::copy_from_slice(&buf[..n]), false, FLOW_TIMEOUT).await?;
             }
         };
         let download = async {
@@ -645,47 +708,41 @@ fn h2_pipe(
                 writer.write_all(&data).await?;
                 recv.flow_control().release_capacity(data.len())?;
             }
+            let _ = writer.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
-        if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+        if let Err(e) = run_duplex_pipe(upload, download).await {
             tracing::debug!("HTTP/2 stream ended: {e:#}");
         }
     });
     io
 }
 
-/// Sends one finite `POST` body over HTTP/2 and checks for `200 OK`.
+/// Sends one finite `POST` body over HTTP/2 and checks for `200 OK`, with the
+/// entire send + response bounded by `HANDSHAKE_TIMEOUT`.
 async fn h2_post_chunk(
     client: &h2::client::SendRequest<Bytes>,
     uri: &http::Uri,
     opts: &Options,
-    mut data: Bytes,
+    data: Bytes,
 ) -> Result<()> {
-    let req = packet_post_request(uri, opts)?;
-    let empty = data.is_empty();
-    let (resp_fut, mut send) = client.clone().ready().await?.send_request(req, empty)?;
-    if !empty {
-        while !data.is_empty() {
-            send.reserve_capacity(data.len());
-            let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
-                .await
-                .context("HTTP/2 closed")??;
-            if cap > 0 {
-                let piece = data.split_to(cap.min(data.len()));
-                let eof = data.is_empty();
-                send.send_data(piece, eof)?;
-            }
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let req = packet_post_request(uri, opts)?;
+        let empty = data.is_empty();
+        let (resp_fut, mut send) = client.clone().ready().await?.send_request(req, empty)?;
+        if !empty {
+            send_h2_bytes(&mut send, data, true, HANDSHAKE_TIMEOUT).await?;
         }
-    }
-    let resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, resp_fut)
-        .await
-        .context("HTTP/2 packet-up POST timed out")??;
-    ensure!(
-        resp.status() == StatusCode::OK,
-        "HTTPS packet-up POST returned HTTP {}",
-        resp.status()
-    );
-    Ok(())
+        let resp = resp_fut.await?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "HTTPS packet-up POST returned HTTP {}",
+            resp.status()
+        );
+        Ok(())
+    })
+    .await
+    .context("HTTP/2 packet-up POST timed out")?
 }
 
 /// Opens an outer TLS 1.3 + HTTP/2 (`h2` ALPN) tunnel to `addr` using `opts.mode`.
@@ -774,9 +831,10 @@ async fn http2(
                         writer.write_all(&data).await?;
                         recv.flow_control().release_capacity(data.len())?;
                     }
+                    let _ = writer.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
-                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                if let Err(e) = run_duplex_pipe(upload, download).await {
                     tracing::debug!("HTTP/2 packet-up ended: {e:#}");
                 }
             });
@@ -829,19 +887,27 @@ async fn http3(
                     loop {
                         let n = reader.read(&mut buf).await?;
                         if n == 0 {
-                            send.finish().await?;
+                            tokio::time::timeout(FLOW_TIMEOUT, send.finish())
+                                .await
+                                .context("HTTP/3 finish timed out")??;
                             return Ok::<_, anyhow::Error>(());
                         }
-                        send.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+                        tokio::time::timeout(
+                            FLOW_TIMEOUT,
+                            send.send_data(Bytes::copy_from_slice(&buf[..n])),
+                        )
+                        .await
+                        .context("HTTP/3 send stalled")??;
                     }
                 };
                 let download = async {
                     while let Some(mut data) = recv.recv_data().await? {
                         writer.write_all_buf(&mut data).await?;
                     }
+                    let _ = writer.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
-                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                if let Err(e) = run_duplex_pipe(upload, download).await {
                     tracing::debug!("HTTP/3 stream ended: {e:#}");
                 }
             });
@@ -867,21 +933,25 @@ async fn http3(
                     loop {
                         let n = reader.read(&mut buf).await?;
                         let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
-                        let mut post = client
-                            .send_request(packet_post_request(&post_uri, &opts)?)
-                            .await?;
-                        if n > 0 {
-                            post.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
-                        }
-                        post.finish().await?;
-                        let resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, post.recv_response())
-                            .await
-                            .context("HTTP/3 packet-up POST timed out")??;
-                        ensure!(
-                            resp.status() == StatusCode::OK,
-                            "HTTPS packet-up POST returned HTTP {}",
-                            resp.status()
-                        );
+                        let chunk = (n > 0).then(|| Bytes::copy_from_slice(&buf[..n]));
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                            let mut post = client
+                                .send_request(packet_post_request(&post_uri, &opts)?)
+                                .await?;
+                            if let Some(data) = chunk {
+                                post.send_data(data).await?;
+                            }
+                            post.finish().await?;
+                            let resp = post.recv_response().await?;
+                            ensure!(
+                                resp.status() == StatusCode::OK,
+                                "HTTPS packet-up POST returned HTTP {}",
+                                resp.status()
+                            );
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                        .context("HTTP/3 packet-up POST timed out")??;
                         if n == 0 {
                             return Ok::<_, anyhow::Error>(());
                         }
@@ -892,9 +962,10 @@ async fn http3(
                     while let Some(mut data) = recv.recv_data().await? {
                         writer.write_all_buf(&mut data).await?;
                     }
+                    let _ = writer.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
-                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                if let Err(e) = run_duplex_pipe(upload, download).await {
                     tracing::debug!("HTTP/3 packet-up ended: {e:#}");
                 }
             });
@@ -970,6 +1041,7 @@ pub(crate) async fn connect(
         }
         tls.alpn_protocols = vec![alpn.to_vec()];
         let config = Arc::new(tls.clone());
+        let tcp_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
         for (index, &addr) in addrs.iter().enumerate() {
             let local = bind.local_for(&addr)?;
             let (version, result) = if proto == Mode::Quic {
@@ -994,10 +1066,17 @@ pub(crate) async fn connect(
                 };
                 ("HTTP/3", result)
             } else {
+                let remaining =
+                    tcp_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining / (addrs.len() - index) as u32;
+                let budget = slice.max(Duration::from_secs(2)).min(remaining);
                 (
                     "HTTP/2",
                     tokio::time::timeout(
-                        HANDSHAKE_TIMEOUT,
+                        budget,
                         http2(addr, local, config.clone(), name.clone(), &uri, opts),
                     )
                     .await
@@ -1163,5 +1242,91 @@ mod tests {
             get_resp.into_body().data().await.unwrap().unwrap(),
             &b"from-server"[..]
         );
+    }
+
+    #[tokio::test]
+    async fn packet_up_slowloris_post_times_out_with_408() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (up_tx, _up_rx) = mpsc::channel::<(u64, Bytes)>(4);
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut h2 = h2::server::handshake(sock).await.unwrap();
+            if let Some(Ok((req, resp))) = h2.accept().await {
+                serve_packet_up_chunk(req.into_body(), resp, up_tx, 0, Duration::from_millis(80)).await;
+            }
+            while h2.accept().await.is_some() {}
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (client, conn) = h2::client::handshake(sock).await.unwrap();
+        let _driver = Driver(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let req = packet_post_request(&"https://localhost/qsh/id/0".parse().unwrap(), &Options::default()).unwrap();
+        // Send headers with end_of_stream=false and never finish the body.
+        let (resp, _send) = client.ready().await.unwrap().send_request(req, false).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(2), resp).await.unwrap().unwrap().status();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn packet_up_zero_window_releases_session_guard_on_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sessions: PacketSessions = Arc::new(StdMutex::new(HashMap::new()));
+        let id = random_session_id();
+        let sessions_srv = sessions.clone();
+        let id_srv = id.clone();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut h2 = h2::server::handshake(sock).await.unwrap();
+            if let Some(Ok((_req, mut resp))) = h2.accept().await {
+                let (up_tx, up_rx) = mpsc::channel::<(u64, Bytes)>(4);
+                sessions_srv.lock().unwrap().insert(id_srv.clone(), up_tx);
+                let ok = Response::builder().header(header::CONTENT_TYPE, OCTET_MIME).body(()).unwrap();
+                let send = resp.send_response(ok, false).unwrap();
+                let guard = SessionGuard { sessions: sessions_srv, id: id_srv };
+                let mut io = packet_up_server_pipe(send, up_rx, guard, Duration::from_millis(80));
+                tokio::spawn(async move {
+                    let _ = io.write_all(b"server-hello").await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                });
+            }
+            while h2.accept().await.is_some() {}
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (client, conn) = h2::client::Builder::new()
+            .initial_window_size(0)
+            .handshake::<_, Bytes>(sock)
+            .await
+            .unwrap();
+        let _driver = Driver(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let req = packet_get_request(&format!("https://localhost/qsh/{id}").parse().unwrap(), &Options::default()).unwrap();
+        let (resp, _) = client.ready().await.unwrap().send_request(req, true).unwrap();
+        let _resp = resp.await.unwrap();
+        // Wait past the 80ms flow-control timeout: SessionGuard must have removed the session.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(sessions.lock().unwrap().is_empty(), "session leaked on zero-window stall");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn duplex_pipe_drains_other_side_on_clean_eof() {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = done.clone();
+        run_duplex_pipe(
+            async { Ok(()) },
+            async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                done2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

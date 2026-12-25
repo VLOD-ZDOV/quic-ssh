@@ -52,6 +52,9 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Requ
                 }
                 3 => {
                     let len = s.read_u8().await? as usize;
+                    if len == 0 {
+                        bail!("empty SOCKS5 domain name");
+                    }
                     let mut name = vec![0u8; len];
                     s.read_exact(&mut name).await?;
                     String::from_utf8(name)?
@@ -142,6 +145,8 @@ mod tests {
         assert_eq!(out, [5, 0xff]);
         let (req, _) = run(&[5, 1, 0, 5, 2, 0, 1, 1, 2, 3, 4, 0, 80]).await;
         assert!(req.is_err());
+        let (req, _) = run(&[5, 1, 0, 5, 1, 0, 3, 0, 0, 80]).await;
+        assert!(req.is_err(), "empty SOCKS5 domain name must be refused");
         assert!(run(&[9]).await.0.is_err());
     }
 }

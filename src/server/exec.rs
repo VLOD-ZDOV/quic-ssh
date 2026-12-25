@@ -295,7 +295,7 @@ impl Pacing {
             changed.as_mut().enable();
             if !self.reports.load(Ordering::SeqCst)
                 || self.input_waits.load(Ordering::SeqCst)
-                || sent <= self.shown.load(Ordering::SeqCst) + SHOWN_WINDOW
+                || sent <= self.shown.load(Ordering::SeqCst).saturating_add(SHOWN_WINDOW)
             {
                 return;
             }

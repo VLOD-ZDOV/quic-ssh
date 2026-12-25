@@ -338,7 +338,7 @@ impl Target {
 
     pub fn resolve_with(s: &str, port: Option<u16>, home: Option<&Path>, sources: &config::Sources) -> Result<Target> {
         let full = sources.full;
-        let (s, url_path) = match s.strip_prefix("https://") {
+        let (s, url_path) = match s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")).then(|| &s[8..]) {
             Some(url) => {
                 let i = url.find('/').ok_or_else(|| ConfigError("expected https://host/path".into()))?;
                 let (authority, path) = url.split_at(i);

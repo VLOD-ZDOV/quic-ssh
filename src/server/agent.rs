@@ -169,10 +169,22 @@ pub async fn forward(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<Conn>, us
     result
 }
 
+/// Concurrent connections served per forwarded agent socket.
+const MAX_AGENT_CONNECTIONS: usize = 64;
+
 /// Takes one client of the socket to the connection there is now.
-fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(sock: S, current: &watch::Receiver<Option<Arc<Conn>>>) {
+fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(
+    sock: S,
+    current: &watch::Receiver<Option<Arc<Conn>>>,
+    slots: &Arc<tokio::sync::Semaphore>,
+) {
     let Some(conn) = current.borrow().clone() else { return };
+    let Ok(slot) = slots.clone().try_acquire_owned() else {
+        debug!("agent connection refused: too many concurrent connections");
+        return;
+    };
     tokio::spawn(async move {
+        let _slot = slot;
         let result = async {
             let (mut s, r) = conn.open_bi().await?;
             write_msg(&mut s, &Opened::Agent).await?;
@@ -192,6 +204,7 @@ fn relay(user: &User) -> Result<Relay> {
     let uid = user.uid;
     let (conn, current) = watch::channel(None::<Arc<Conn>>);
     let path = dir.socket();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_AGENT_CONNECTIONS));
     let task = tokio::spawn(async move {
         loop {
             let sock = match listener.accept().await {
@@ -209,7 +222,7 @@ fn relay(user: &User) -> Result<Relay> {
                     continue;
                 }
             }
-            serve(sock, &current);
+            serve(sock, &current, &slots);
         }
     });
     Ok(Relay { conn, path, dir, listening: task.abort_handle() })
@@ -225,6 +238,7 @@ fn relay(_user: &User) -> Result<Relay> {
     let mut pipe = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).context("cannot create the agent's pipe")?;
     let (conn, current) = watch::channel(None::<Arc<Conn>>);
     let path = PathBuf::from(&name);
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_AGENT_CONNECTIONS));
     let task = tokio::spawn(async move {
         loop {
             if let Err(e) = pipe.connect().await {
@@ -239,7 +253,7 @@ fn relay(_user: &User) -> Result<Relay> {
                     return;
                 }
             };
-            serve(std::mem::replace(&mut pipe, next), &current);
+            serve(std::mem::replace(&mut pipe, next), &current, &slots);
         }
     });
     Ok(Relay { conn, path, listening: task.abort_handle() })
