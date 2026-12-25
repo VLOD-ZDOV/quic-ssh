@@ -159,7 +159,7 @@ async fn connect_display(display: &str) -> Result<Box<dyn Stream>> {
         }
     }
     let host = if host.is_empty() || host == "unix" { "localhost" } else { host };
-    let port = u16::try_from(6000 + number).context("bad display number")?;
+    let port = 6000u32.checked_add(number).and_then(|p| u16::try_from(p).ok()).context("bad display number")?;
     let tcp = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("cannot connect to {host}:{port}"))?;
     let _ = tcp.set_nodelay(true);
     Ok(Box::new(tcp))

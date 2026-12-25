@@ -275,7 +275,7 @@ pub(super) fn keep_alive(sock: &TcpStream, alive: Option<super::Alive>) {
     // acknowledgement (output to a client that vanished), only this ends it
     // before the retransmissions give up, which takes some 15 minutes.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(e) = socket2::SockRef::from(sock).set_tcp_user_timeout(Some(time + interval * retries)) {
+    if let Err(e) = socket2::SockRef::from(sock).set_tcp_user_timeout(Some(time.saturating_add(interval.saturating_mul(retries)))) {
         tracing::debug!("TCP user timeout: {e}");
     }
 }

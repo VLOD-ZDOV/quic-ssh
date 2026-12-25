@@ -530,6 +530,12 @@ const DEFAULT_ALIVE: (Duration, u32) = (Duration::from_secs(5), 3);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// A `-N` hold stops reconnecting after this long (qshd's default `session_timeout`).
 const HOLD_GIVE_UP: Duration = Duration::from_secs(3600);
+/// An interactive session stops reconnecting after this long if the server never comes back.
+const SESSION_GIVE_UP: Duration = Duration::from_secs(600);
+
+fn is_reconnect_cancel(chunk: &[u8]) -> bool {
+    chunk.iter().any(|&b| b == 0x03 || b == 0x04)
+}
 /// Every reconnect starts compression afresh, and a clean start is what
 /// someone reading a secret off message sizes needs, which a person on the
 /// network can force by dropping packets: so many in this time end it.
@@ -867,10 +873,12 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
     // stopped (`~^Z`), which is no silence of the server's.
     let answered: Heard = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reconnecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if opts.stdin_null {
         let _ = stdin_tx.send(ClientMsg::StdinEof).await;
     } else {
         let disconnect = disconnect.clone();
+        let reconnecting = reconnecting.clone();
         let forwarder = opts.forwarder.clone();
         #[cfg(unix)]
         let (answered, suspended) = (answered.clone(), suspended.clone());
@@ -879,10 +887,31 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
             loop {
                 match input.next().await {
                     None => {
-                        let _ = stdin_tx.send(ClientMsg::StdinEof).await;
+                        if reconnecting.load(std::sync::atomic::Ordering::SeqCst) {
+                            disconnect.notify_one();
+                        } else {
+                            let _ = stdin_tx.send(ClientMsg::StdinEof).await;
+                        }
                         break;
                     }
                     Some(chunk) => {
+                        // While reconnecting in raw mode, Ctrl+C (0x03) and Ctrl+D (0x04)
+                        // arrive as bytes instead of signals: let them cancel immediately
+                        // without blocking on `stdin_tx`.
+                        if reconnecting.load(std::sync::atomic::Ordering::SeqCst) {
+                            if is_reconnect_cancel(&chunk) {
+                                disconnect.notify_one();
+                                break;
+                            }
+                            if let Some(e) = escapes.as_mut() {
+                                let (_, actions) = e.process(&chunk);
+                                if actions.iter().any(|a| matches!(a, EscapeAction::Disconnect)) {
+                                    disconnect.notify_one();
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         let (data, actions) = match escapes.as_mut() {
                             Some(e) => e.process(&chunk),
                             None => (chunk, Vec::new()),
@@ -1194,7 +1223,8 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
             break 255;
         };
         // The connection is gone: reconnect and pick the session up where we were.
-        let _ = stderr.write_all(b"\r\n[qsh: connection lost, reconnecting... type ~. to give up]\r\n").await;
+        let _ = stderr.write_all(b"\r\n[qsh: connection lost, reconnecting... press Ctrl+C, Ctrl+D or ~. to cancel]\r\n").await;
+        reconnecting.store(true, std::sync::atomic::Ordering::SeqCst);
         let old = conn.clone();
         tokio::spawn(async move { old.close().await });
         let mut delay = Duration::from_secs(1);
@@ -1203,10 +1233,15 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
         let resumed = loop {
             tokio::select! {
                 () = disconnect.notified() => break None,
-                code = &mut stop => return Ok(code),
+                () = opts.quit.notified() => break None,
+                code = &mut stop => {
+                    reconnecting.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(code);
+                }
                 res = resume(reconnect, token, received) => match res {
                     Ok(x) => break Some(x),
                     Err(ResumeError::Gone(e)) => {
+                        reconnecting.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = stderr.write_all(format!("[qsh: {e}]\r\n").as_bytes()).await;
                         drop(raw);
                         if let Some(claim) = claim.take() {
@@ -1216,18 +1251,29 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                     }
                     Err(ResumeError::Retry(e)) => {
                         tracing::debug!("reconnect: {e:#}");
+                        if waiting.since.elapsed() >= SESSION_GIVE_UP {
+                            let reason: String = format!("{e:#}").lines().next().unwrap_or_default().chars().filter(|&c| !crate::proto::hidden(c)).collect();
+                            let _ = stderr.write_all(format!("[qsh: giving up after {} s: {reason}]\r\n", SESSION_GIVE_UP.as_secs()).as_bytes()).await;
+                            break None;
+                        }
                         if let Some(text) = waiting.note(&e, delay) {
                             let _ = stderr.write_all(format!("{text}\r\n").as_bytes()).await;
                         }
                         tokio::select! {
                             () = tokio::time::sleep(delay) => {}
                             () = disconnect.notified() => break None,
+                            () = opts.quit.notified() => break None,
+                            code = &mut stop => {
+                                reconnecting.store(false, std::sync::atomic::Ordering::SeqCst);
+                                return Ok(code);
+                            }
                         }
                         delay = (delay * 2).min(MAX_RETRY_DELAY);
                     }
                 }
             }
         };
+        reconnecting.store(false, std::sync::atomic::Ordering::SeqCst);
         let Some((new_conn, new_send, new_recv)) = resumed else {
             let _ = stderr.write_all(b"\r\nConnection closed (the session is kept on the server for a while).\r\n").await;
             left = true;
@@ -1284,6 +1330,14 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_c_and_ctrl_d_cancel_reconnect() {
+        assert!(is_reconnect_cancel(b"\x03"));
+        assert!(is_reconnect_cancel(b"\x04"));
+        assert!(is_reconnect_cancel(b"abc\x03"));
+        assert!(!is_reconnect_cancel(b"hello\r\n"));
+    }
 
     #[test]
     fn a_slow_reconnect_is_told_about_once_per_reason() {

@@ -34,8 +34,8 @@ fn transport_config(server: bool, alive: Option<super::Alive>) -> Arc<TransportC
         None => (super::KEEPALIVE, super::IDLE_TIMEOUT),
     };
     t.keep_alive_interval(Some(keepalive));
-    // QUIC allows idle timeouts up to 2^62 ms; ours are far below.
-    t.max_idle_timeout(idle.try_into().ok());
+    // QUIC allows idle timeouts up to 2^62 ms; clamp instead of disabling on overflow.
+    t.max_idle_timeout(Some(idle.try_into().unwrap_or_else(|_| quinn::IdleTimeout::from(VarInt::MAX))));
     // Larger windows than the defaults so bulk copies are not window-limited
     // on long links. A server's is an eighth of its connection buffer, so
     // fewer than 8 stuck streams cannot fill it and stop the connection.

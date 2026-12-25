@@ -1,6 +1,7 @@
 //! Transport abstraction: QUIC (preferred) or TLS-over-TCP with yamux multiplexing.
 
 pub(crate) mod https;
+pub use https::TunnelMode as HttpsMode;
 mod quic;
 #[cfg(unix)]
 pub mod shared;

@@ -1,14 +1,54 @@
-//! A single full-duplex POST per qsh connection. HTTPS terminates at the
-//! reverse proxy. The body in each direction is still the normal qsh TLS
-//! stream, with the same host key, exporter and yamux as a direct connection.
+//! Native HTTPS tunnel transport: `stream-one` (single full-duplex `POST`) or
+//! `packet-up` (XHTTP-style split `GET` download + sequential `POST` uploads).
+//!
+//! # Architecture
+//!
+//! ```text
+//! qsh client ── HTTPS (HTTP/3 or HTTP/2, TLS 1.3) ──► reverse proxy ── h2c (loopback) ──► qshd
+//!            └────────────── end-to-end qsh TLS + host key + yamux ──────────────────────┘
+//! ```
+//!
+//! - The reverse proxy terminates only the outer HTTPS layer and forwards
+//!   requests over cleartext HTTP/2 (`h2c`) to `qshd` listening on a loopback
+//!   address (`127.0.0.1` or `[::1]`).
+//! - Inside the HTTP stream(s), `qsh` and `qshd` still run the normal inner
+//!   TLS 1.3 handshake, verify the `qshd` host key, derive the TLS exporter,
+//!   and multiplex sessions over `yamux`. The proxy sees HTTP metadata (host,
+//!   path, timing, byte volume) but cannot read or tamper with session data.
+//! - Two wire modes are supported on the same `http_path`:
+//!   - `stream-one` (default): one bidirectional `POST <path>` with
+//!     `Content-Type: application/qsh`. Fastest, works with Caddy (`h2c://`)
+//!     and Nginx 1.29.4+ (`proxy_http_version 2`).
+//!   - `packet-up` (XHTTP-style): one streaming `GET <path>/<32-hex-id>` for
+//!     server->client bytes and finite `POST <path>/<32-hex-id>/<seq>` chunks
+//!     (`Content-Type: application/octet-stream`, `X-Padding`) for
+//!     client->server bytes. Works through Cloudflare and proxies that buffer
+//!     `POST` request bodies.
+//! - Because every stream travels over one ordered byte stream, QUIC unreliable
+//!   datagrams (UDP forwarding over datagrams) are unavailable in this mode.
+//!
+//! # Security invariants
+//!
+//! - `qshd` refuses non-loopback listen addresses or `tcp = false` when
+//!   `http_path` is set ([`check_backend`]).
+//! - `qshd` never trusts `X-Forwarded-For` or `Forwarded` headers; all peers
+//!   report the proxy's loopback address.
+//! - Only exact `stream-one` (`POST <path>`) or valid `packet-up`
+//!   (`GET <path>/<id>`, `POST <path>/<id>/<seq>`) requests are accepted;
+//!   everything else receives `404`.
+//! - Both outer HTTP/3 and HTTP/2 require TLS 1.3 and verify the server
+//!   certificate against bundled WebPKI roots or a trusted `HTTPSCAFile`.
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use bytes::Bytes;
-use http::{header, Request, Response, StatusCode};
+use bytes::{Bytes, BytesMut};
+use http::header::HeaderValue;
+use http::{header, Method, Request, Response, StatusCode};
+use rand::Rng;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
@@ -17,10 +57,77 @@ use tokio::task::JoinHandle;
 
 use super::{Bind, Family, Incoming, Mode, HANDSHAKE_TIMEOUT};
 
+/// `stream-one` `Content-Type` (backward-compatible with v2.3.0).
 const MIME: &str = "application/qsh";
+/// Neutral binary `Content-Type` used by `packet-up` (also accepted on `stream-one`).
+const OCTET_MIME: &str = "application/octet-stream";
+/// Internal duplex pipe buffer between the HTTP stream and the inner TLS layer.
 const BUFFER: usize = 64 * 1024;
+/// Maximum payload chunk read per write into HTTP/2 or HTTP/3 DATA frames.
 const FRAME: usize = 16 * 1024;
+/// Client upload chunk size for `packet-up` POST requests.
+const PACKET_UP_CHUNK: usize = 32 * 1024;
+/// Maximum `packet-up` POST body accepted by `qshd` (larger returns `413`).
+const MAX_PACKET_UP_CHUNK: usize = 64 * 1024;
+/// Maximum concurrent `packet-up` sessions tracked by one `Backend`.
+const MAX_PACKET_SESSIONS: usize = 128;
+/// Maximum out-of-order `packet-up` chunks buffered per session.
+const MAX_REORDER_CHUNKS: usize = 32;
+/// Maximum out-of-order `packet-up` bytes buffered per session.
+const MAX_REORDER_BYTES: usize = 512 * 1024;
+/// Maximum length of a custom `HTTPSUserAgent` header value.
+const MAX_USER_AGENT: usize = 512;
 
+/// Wire mode for the HTTPS tunnel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TunnelMode {
+    /// Single bidirectional `POST <path>` (fastest; requires full-duplex proxy).
+    #[default]
+    StreamOne,
+    /// XHTTP-style split `GET <path>/<id>` + sequential `POST <path>/<id>/<seq>`
+    /// (works through Cloudflare and proxies that buffer POST bodies).
+    PacketUp,
+}
+
+impl TunnelMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stream-one" | "stream" | "auto" => Ok(Self::StreamOne),
+            "packet-up" | "xhttp" => Ok(Self::PacketUp),
+            other => bail!("HTTPSMode must be stream-one or packet-up, got {other:?}"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StreamOne => "stream-one",
+            Self::PacketUp => "packet-up",
+        }
+    }
+}
+
+/// Client-side HTTPS tunnel options.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub mode: TunnelMode,
+    pub user_agent: Option<String>,
+}
+
+/// Validates a custom `HTTPSUserAgent` value (non-empty, bounded, valid HTTP header).
+pub(crate) fn check_user_agent(ua: &str) -> Result<()> {
+    ensure!(
+        !ua.is_empty() && ua.len() <= MAX_USER_AGENT && HeaderValue::from_str(ua).is_ok(),
+        "HTTPSUserAgent must be a valid single-line HTTP header value (at most {MAX_USER_AGENT} bytes)"
+    );
+    Ok(())
+}
+
+/// Validates an HTTPS tunnel path (`http_path` / `HTTPSPath`).
+///
+/// Requires a leading `/`, at most 2048 bytes, non-empty segments (no `//`,
+/// trailing `/`, `.`, or `..`), and only unreserved ASCII path characters
+/// (`A-Z`, `a-z`, `0-9`, `/`, `.`, `_`, `~`, `-`) — no query string, fragment,
+/// or percent-encoding.
 pub(crate) fn check_path(path: &str) -> Result<()> {
     ensure!(
         path.starts_with('/')
@@ -37,6 +144,10 @@ pub(crate) fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates server-side backend settings before binding the `h2c` listener.
+///
+/// The backend carries cleartext HTTP/2 between the local reverse proxy and
+/// `qshd`, so it is restricted to loopback addresses with `tcp = true`.
 pub(crate) fn check_backend(addr: SocketAddr, tcp: bool, path: &str) -> Result<()> {
     ensure!(
         tcp && addr.ip().is_loopback(),
@@ -45,8 +156,8 @@ pub(crate) fn check_backend(addr: SocketAddr, tcp: bool, path: &str) -> Result<(
     check_path(path)
 }
 
-// Stop polling a connection if its only consumer goes away, including on
-// timeout during establishment. Dropping a bare JoinHandle detaches the task.
+/// Aborts a background HTTP connection driver task when dropped, preventing
+/// detached tasks on cancellation or handshake timeout.
 struct Driver(JoinHandle<()>);
 impl Drop for Driver {
     fn drop(&mut self) {
@@ -54,6 +165,25 @@ impl Drop for Driver {
     }
 }
 
+/// Server-side table of active `packet-up` sessions keyed by 32-hex session ID.
+type PacketSessions = Arc<StdMutex<HashMap<String, mpsc::Sender<(u64, Bytes)>>>>;
+
+/// Removes a `packet-up` session from [`PacketSessions`] when its `GET` stream ends.
+struct SessionGuard {
+    sessions: PacketSessions,
+    id: String,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.sessions.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// Loopback cleartext HTTP/2 (`h2c`) listener that accepts tunneled `qsh`
+/// connections from a local reverse proxy (Caddy, Nginx, Cloudflare Tunnel, etc.).
 pub(super) struct Backend {
     pub addr: SocketAddr,
     incoming: Mutex<mpsc::Receiver<Incoming>>,
@@ -61,6 +191,13 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    /// Binds a loopback TCP listener and spawns the `h2c` accept loop.
+    ///
+    /// Concurrency is bounded at two layers before handing off to `qshd`'s
+    /// normal connection admission limits: at most 64 concurrent proxy TCP
+    /// connections (`slots`), up to 64 concurrent HTTP/2 streams per proxy
+    /// connection, a 32-slot handoff queue (overflow returns HTTP `503`), and
+    /// at most 128 concurrent `packet-up` sessions.
     pub async fn bind(
         addr: SocketAddr,
         path: String,
@@ -69,7 +206,8 @@ impl Backend {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let (tx, rx) = mpsc::channel(32);
-        // One Caddy connection can carry many independent logins. Bound the
+        let sessions: PacketSessions = Arc::new(StdMutex::new(HashMap::new()));
+        // One proxy connection can carry many independent logins. Bound the
         // HTTP work before handing each stream to qshd's normal admission limits.
         let slots = Arc::new(tokio::sync::Semaphore::new(64));
         let task = tokio::spawn(async move {
@@ -84,10 +222,11 @@ impl Backend {
                         continue;
                     }
                 };
-                let (path, tx, tls) = (path.clone(), tx.clone(), tls.clone());
+                let (path, tx, tls, sessions) =
+                    (path.clone(), tx.clone(), tls.clone(), sessions.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = serve(socket, peer, &path, tls, tx).await {
+                    if let Err(e) = serve(socket, peer, &path, tls, tx, sessions).await {
                         tracing::debug!("h2c proxy connection ended: {e:#}");
                     }
                 });
@@ -110,12 +249,67 @@ impl Backend {
     }
 }
 
+/// Checks whether `id` is a valid 128-bit lowercase hex `packet-up` session ID.
+fn is_session_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+enum Route<'a> {
+    /// `POST <path>` (`stream-one`).
+    StreamOne(&'static str),
+    /// `GET <path>/<id>` (`packet-up` download stream).
+    PacketDown(&'a str),
+    /// `POST <path>/<id>/<seq>` (`packet-up` upload chunk).
+    PacketUp(&'a str, u64),
+}
+
+fn route<'a>(req: &'a Request<h2::RecvStream>, base: &str) -> Option<Route<'a>> {
+    // Reject query strings or non-matching prefixes.
+    let pq = req.uri().path_and_query()?.as_str();
+    let rest = pq.strip_prefix(base)?;
+    let ct = req.headers().get(header::CONTENT_TYPE);
+    if rest.is_empty() {
+        if req.method() != Method::POST {
+            return None;
+        }
+        let mime = match ct.and_then(|v| v.to_str().ok()) {
+            Some(MIME) => MIME,
+            Some(OCTET_MIME) => OCTET_MIME,
+            _ => return None,
+        };
+        return Some(Route::StreamOne(mime));
+    }
+    let tail = rest.strip_prefix('/')?;
+    match *req.method() {
+        Method::GET if is_session_id(tail) => Some(Route::PacketDown(tail)),
+        Method::POST => {
+            let (id, seq_str) = tail.split_once('/')?;
+            if !is_session_id(id) || seq_str.is_empty() || seq_str.len() > 20 {
+                return None;
+            }
+            if ct.and_then(|v| v.to_str().ok()) != Some(OCTET_MIME) {
+                return None;
+            }
+            let seq: u64 = seq_str.parse().ok()?;
+            Some(Route::PacketUp(id, seq))
+        }
+        _ => None,
+    }
+}
+
+/// Serves one `h2c` TCP connection from the local reverse proxy.
+///
+/// Closes idle proxy connections that have no active streams for 30 s.
+/// Supports both `stream-one` (`POST <path>`) and `packet-up`
+/// (`GET <path>/<id>` + `POST <path>/<id>/<seq>`). Unknown routes return `404`,
+/// oversized chunks return `413`, and saturated queues return `503`.
 async fn serve(
     socket: TcpStream,
     peer: SocketAddr,
     path: &str,
     tls: Arc<rustls::ServerConfig>,
     tx: mpsc::Sender<Incoming>,
+    sessions: PacketSessions,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let local = socket.local_addr()?.ip();
@@ -139,41 +333,261 @@ async fn serve(
         };
         let Some(next) = next else { break };
         let (req, mut response) = next?;
-        if req.method() != http::Method::POST
-            || req.uri().path_and_query().map(|p| p.as_str()) != Some(path)
-            || req
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_none_or(|v| v != MIME)
-        {
-            let _ = response.send_response(Response::builder().status(404).body(())?, true);
-            continue;
+        match route(&req, path) {
+            None => {
+                let _ = response.send_response(Response::builder().status(404).body(())?, true);
+            }
+            Some(Route::StreamOne(mime)) => {
+                let Ok(slot) = tx.try_reserve() else {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
+                    continue;
+                };
+                let ok = Response::builder()
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-accel-buffering", "no")
+                    .body(())?;
+                let Ok(send) = response.send_response(ok, false) else {
+                    continue;
+                };
+                let stream = h2_pipe(send, req.into_body(), None);
+                // Do not accept a claimed source address from HTTP headers.
+                slot.send(Incoming::Http(stream, peer, tls.clone(), local));
+            }
+            Some(Route::PacketDown(id)) => {
+                let id = id.to_string();
+                let Ok(slot) = tx.try_reserve() else {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
+                    continue;
+                };
+                let (up_tx, up_rx) = mpsc::channel::<(u64, Bytes)>(MAX_REORDER_CHUNKS);
+                let inserted = {
+                    let mut map = sessions.lock().unwrap();
+                    if map.contains_key(&id) {
+                        Err(StatusCode::CONFLICT)
+                    } else if map.len() >= MAX_PACKET_SESSIONS {
+                        Err(StatusCode::SERVICE_UNAVAILABLE)
+                    } else {
+                        map.insert(id.clone(), up_tx);
+                        Ok(())
+                    }
+                };
+                if let Err(code) = inserted {
+                    let _ = response.send_response(Response::builder().status(code).body(())?, true);
+                    continue;
+                }
+                let ok = Response::builder()
+                    .header(header::CONTENT_TYPE, OCTET_MIME)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-accel-buffering", "no")
+                    .body(())?;
+                let Ok(send) = response.send_response(ok, false) else {
+                    sessions.lock().unwrap().remove(&id);
+                    continue;
+                };
+                let guard = SessionGuard { sessions: sessions.clone(), id };
+                let stream = packet_up_server_pipe(send, up_rx, guard);
+                slot.send(Incoming::Http(stream, peer, tls.clone(), local));
+            }
+            Some(Route::PacketUp(id, seq)) => {
+                let sender = sessions.lock().unwrap().get(id).cloned();
+                let Some(sender) = sender else {
+                    let _ = response.send_response(Response::builder().status(404).body(())?, true);
+                    continue;
+                };
+                let body = req.into_body();
+                tokio::spawn(async move {
+                    serve_packet_up_chunk(body, response, sender, seq).await;
+                });
+            }
         }
-        let Ok(slot) = tx.try_reserve() else {
-            let _ = response.send_response(Response::builder().status(503).body(())?, true);
-            continue;
-        };
-        let ok = Response::builder()
-            .header(header::CONTENT_TYPE, MIME)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(())?;
-        let Ok(send) = response.send_response(ok, false) else {
-            continue;
-        };
-        let stream = h2_pipe(send, req.into_body(), None);
-        // Do not accept a claimed source address from HTTP headers.
-        slot.send(Incoming::Http(stream, peer, tls.clone(), local));
     }
     Ok(())
 }
 
-fn request(uri: &http::Uri) -> Result<Request<()>> {
-    Ok(Request::post(uri)
-        .header(header::CONTENT_TYPE, MIME)
+/// Reads one `packet-up` `POST` body (up to [`MAX_PACKET_UP_CHUNK`]) and feeds
+/// it to the session's ordered reassembler, replying `200`, `413`, `404`, or `503`.
+async fn serve_packet_up_chunk(
+    mut recv: h2::RecvStream,
+    mut response: h2::server::SendResponse<Bytes>,
+    sender: mpsc::Sender<(u64, Bytes)>,
+    seq: u64,
+) {
+    let mut buf = BytesMut::new();
+    while let Some(chunk) = recv.data().await {
+        let Ok(data) = chunk else {
+            return;
+        };
+        if buf.len() + data.len() > MAX_PACKET_UP_CHUNK {
+            let _ = response.send_response(
+                Response::builder().status(StatusCode::PAYLOAD_TOO_LARGE).body(()).unwrap(),
+                true,
+            );
+            return;
+        }
+        buf.extend_from_slice(&data);
+        let _ = recv.flow_control().release_capacity(data.len());
+    }
+    let status = match tokio::time::timeout(HANDSHAKE_TIMEOUT, sender.send((seq, buf.freeze()))).await {
+        Ok(Ok(())) => StatusCode::OK,
+        Ok(Err(_)) => StatusCode::NOT_FOUND,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    if let Ok(resp) = Response::builder()
+        .status(status)
         .header(header::CACHE_CONTROL, "no-store")
+        .body(())
+    {
+        let _ = response.send_response(resp, true);
+    }
+}
+
+/// Bridges a `packet-up` session's `GET` download stream and ordered `POST`
+/// upload channel to a `tokio::io::DuplexStream` for the inner TLS + yamux layer.
+fn packet_up_server_pipe(
+    mut send: h2::SendStream<Bytes>,
+    mut up_rx: mpsc::Receiver<(u64, Bytes)>,
+    guard: SessionGuard,
+) -> DuplexStream {
+    let (io, pipe) = tokio::io::duplex(BUFFER);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let (mut reader, mut writer) = tokio::io::split(pipe);
+        let download = async {
+            let mut buf = [0; FRAME];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    send.send_data(Bytes::new(), true)?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let mut data = Bytes::copy_from_slice(&buf[..n]);
+                while !data.is_empty() {
+                    send.reserve_capacity(data.len());
+                    let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
+                        .await
+                        .context("HTTP/2 GET closed")??;
+                    if cap > 0 {
+                        send.send_data(data.split_to(cap.min(data.len())), false)?;
+                    }
+                }
+            }
+        };
+        let upload = async {
+            let mut next_seq: u64 = 0;
+            let mut reorder: BTreeMap<u64, Bytes> = BTreeMap::new();
+            let mut reorder_bytes: usize = 0;
+            while let Some((seq, data)) = up_rx.recv().await {
+                if seq < next_seq {
+                    continue;
+                }
+                if seq == next_seq {
+                    if data.is_empty() {
+                        let _ = writer.shutdown().await;
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    writer.write_all(&data).await?;
+                    next_seq = next_seq.saturating_add(1);
+                    while let Some(queued) = reorder.remove(&next_seq) {
+                        reorder_bytes = reorder_bytes.saturating_sub(queued.len());
+                        if queued.is_empty() {
+                            let _ = writer.shutdown().await;
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        writer.write_all(&queued).await?;
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                } else {
+                    if reorder.contains_key(&seq) {
+                        continue;
+                    }
+                    if reorder.len() >= MAX_REORDER_CHUNKS
+                        || reorder_bytes.saturating_add(data.len()) > MAX_REORDER_BYTES
+                    {
+                        bail!("packet-up reorder buffer exceeded");
+                    }
+                    reorder_bytes += data.len();
+                    reorder.insert(seq, data);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(e) = tokio::select! { r = download => r, r = upload => r } {
+            tracing::debug!("packet-up session ended: {e:#}");
+        }
+    });
+    io
+}
+
+/// Generates a random 128-bit lowercase hex session ID for `packet-up`.
+fn random_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Generates a random ASCII alphanumeric padding string (16..=64 bytes) for `X-Padding`.
+fn random_padding() -> String {
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rng = rand::thread_rng();
+    let len = rng.gen_range(16..=64);
+    (0..len)
+        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+        .collect()
+}
+
+fn attach_common_headers(
+    mut builder: http::request::Builder,
+    opts: &Options,
+    padding: bool,
+) -> http::request::Builder {
+    builder = builder.header(header::CACHE_CONTROL, "no-store");
+    if let Some(ua) = &opts.user_agent {
+        builder = builder.header(header::USER_AGENT, ua.as_str());
+    }
+    if padding {
+        builder = builder.header("x-padding", random_padding());
+    }
+    builder
+}
+
+/// Builds the streaming `POST` request sent over HTTP/2 or HTTP/3 (`stream-one`).
+fn request(uri: &http::Uri, opts: &Options) -> Result<Request<()>> {
+    Ok(attach_common_headers(Request::post(uri).header(header::CONTENT_TYPE, MIME), opts, false)
         .body(())?)
 }
 
+/// Builds a `packet-up` `GET <path>/<id>` download request.
+fn packet_get_request(uri: &http::Uri, opts: &Options) -> Result<Request<()>> {
+    Ok(attach_common_headers(Request::get(uri), opts, true).body(())?)
+}
+
+/// Builds a `packet-up` `POST <path>/<id>/<seq>` upload request.
+fn packet_post_request(uri: &http::Uri, opts: &Options) -> Result<Request<()>> {
+    Ok(attach_common_headers(
+        Request::post(uri).header(header::CONTENT_TYPE, OCTET_MIME),
+        opts,
+        true,
+    )
+    .body(())?)
+}
+
+fn uri_with_suffix(base: &http::Uri, suffix: &str) -> Result<http::Uri> {
+    let authority = base.authority().context("missing URI authority")?.as_str();
+    let path = format!("{}{suffix}", base.path());
+    Ok(http::Uri::builder()
+        .scheme("https")
+        .authority(authority)
+        .path_and_query(path)
+        .build()?)
+}
+
+/// Verifies the proxy/backend returned `200 OK` with an expected qsh `Content-Type`.
 fn check_response<T>(resp: &Response<T>) -> Result<()> {
     ensure!(
         resp.status() == StatusCode::OK,
@@ -183,12 +597,19 @@ fn check_response<T>(resp: &Response<T>) -> Result<()> {
     ensure!(
         resp.headers()
             .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v == MIME),
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == MIME || v == OCTET_MIME),
         "HTTPS endpoint did not return a qsh stream"
     );
     Ok(())
 }
 
+/// Bridges an HTTP/2 bidirectional stream (`SendStream` + `RecvStream`) to a
+/// `tokio::io::DuplexStream` suitable for the inner TLS + yamux transport.
+///
+/// Respects HTTP/2 flow control in both directions (`reserve_capacity` on
+/// upload, `release_capacity` after writing downloaded bytes) and keeps
+/// `driver` alive until the pipe ends.
 fn h2_pipe(
     mut send: h2::SendStream<Bytes>,
     mut recv: h2::RecvStream,
@@ -233,12 +654,48 @@ fn h2_pipe(
     io
 }
 
+/// Sends one finite `POST` body over HTTP/2 and checks for `200 OK`.
+async fn h2_post_chunk(
+    client: &h2::client::SendRequest<Bytes>,
+    uri: &http::Uri,
+    opts: &Options,
+    mut data: Bytes,
+) -> Result<()> {
+    let req = packet_post_request(uri, opts)?;
+    let empty = data.is_empty();
+    let (resp_fut, mut send) = client.clone().ready().await?.send_request(req, empty)?;
+    if !empty {
+        while !data.is_empty() {
+            send.reserve_capacity(data.len());
+            let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .context("HTTP/2 closed")??;
+            if cap > 0 {
+                let piece = data.split_to(cap.min(data.len()));
+                let eof = data.is_empty();
+                send.send_data(piece, eof)?;
+            }
+        }
+    }
+    let resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, resp_fut)
+        .await
+        .context("HTTP/2 packet-up POST timed out")??;
+    ensure!(
+        resp.status() == StatusCode::OK,
+        "HTTPS packet-up POST returned HTTP {}",
+        resp.status()
+    );
+    Ok(())
+}
+
+/// Opens an outer TLS 1.3 + HTTP/2 (`h2` ALPN) tunnel to `addr` using `opts.mode`.
 async fn http2(
     addr: SocketAddr,
     local: Option<SocketAddr>,
     tls: Arc<rustls::ClientConfig>,
     name: ServerName<'static>,
     uri: &http::Uri,
+    opts: &Options,
 ) -> Result<DuplexStream> {
     let socket = match local {
         Some(local) => {
@@ -269,18 +726,73 @@ async fn http2(
     let driver = Driver(tokio::spawn(async move {
         let _ = conn.await;
     }));
-    let (response, send) = client.ready().await?.send_request(request(uri)?, false)?;
-    let response = response.await?;
-    check_response(&response)?;
-    Ok(h2_pipe(send, response.into_body(), Some(driver)))
+    match opts.mode {
+        TunnelMode::StreamOne => {
+            let (response, send) = client.ready().await?.send_request(request(uri, opts)?, false)?;
+            let response = response.await?;
+            check_response(&response)?;
+            Ok(h2_pipe(send, response.into_body(), Some(driver)))
+        }
+        TunnelMode::PacketUp => {
+            let id = random_session_id();
+            let get_uri = uri_with_suffix(uri, &format!("/{id}"))?;
+            let (response, _) = client
+                .clone()
+                .ready()
+                .await?
+                .send_request(packet_get_request(&get_uri, opts)?, true)?;
+            let response = response.await?;
+            check_response(&response)?;
+            let mut recv = response.into_body();
+            let (io, pipe) = tokio::io::duplex(BUFFER);
+            let base_uri = uri.clone();
+            let opts = opts.clone();
+            tokio::spawn(async move {
+                let _driver = driver;
+                let (mut reader, mut writer) = tokio::io::split(pipe);
+                let upload = async {
+                    let mut buf = vec![0u8; PACKET_UP_CHUNK];
+                    let mut seq: u64 = 0;
+                    loop {
+                        let n = reader.read(&mut buf).await?;
+                        let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
+                        let chunk = if n == 0 {
+                            Bytes::new()
+                        } else {
+                            Bytes::copy_from_slice(&buf[..n])
+                        };
+                        h2_post_chunk(&client, &post_uri, &opts, chunk).await?;
+                        if n == 0 {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        seq = seq.saturating_add(1);
+                    }
+                };
+                let download = async {
+                    while let Some(data) = recv.data().await {
+                        let data = data?;
+                        writer.write_all(&data).await?;
+                        recv.flow_control().release_capacity(data.len())?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                    tracing::debug!("HTTP/2 packet-up ended: {e:#}");
+                }
+            });
+            Ok(io)
+        }
+    }
 }
 
+/// Opens an outer QUIC + HTTP/3 (`h3` ALPN) tunnel to `addr` using `opts.mode`.
 async fn http3(
     addr: SocketAddr,
     local: Option<SocketAddr>,
     tls: Arc<rustls::ClientConfig>,
     host: &str,
     uri: &http::Uri,
+    opts: &Options,
 ) -> Result<DuplexStream> {
     let any = if addr.is_ipv4() {
         "0.0.0.0:0"
@@ -302,48 +814,119 @@ async fn http3(
     let driver = Driver(tokio::spawn(async move {
         let _ = conn.wait_idle().await;
     }));
-    let mut stream = client.send_request(request(uri)?).await?;
-    let response = stream.recv_response().await?;
-    check_response(&response)?;
-    let (mut send, mut recv) = stream.split();
-    let (io, pipe) = tokio::io::duplex(BUFFER);
-    tokio::spawn(async move {
-        let _keep = (driver, client, endpoint);
-        let (mut reader, mut writer) = tokio::io::split(pipe);
-        let upload = async {
-            let mut buf = [0; FRAME];
-            loop {
-                let n = reader.read(&mut buf).await?;
-                if n == 0 {
-                    send.finish().await?;
-                    return Ok::<_, anyhow::Error>(());
+    match opts.mode {
+        TunnelMode::StreamOne => {
+            let mut stream = client.send_request(request(uri, opts)?).await?;
+            let response = stream.recv_response().await?;
+            check_response(&response)?;
+            let (mut send, mut recv) = stream.split();
+            let (io, pipe) = tokio::io::duplex(BUFFER);
+            tokio::spawn(async move {
+                let _keep = (driver, client, endpoint);
+                let (mut reader, mut writer) = tokio::io::split(pipe);
+                let upload = async {
+                    let mut buf = [0; FRAME];
+                    loop {
+                        let n = reader.read(&mut buf).await?;
+                        if n == 0 {
+                            send.finish().await?;
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        send.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+                    }
+                };
+                let download = async {
+                    while let Some(mut data) = recv.recv_data().await? {
+                        writer.write_all_buf(&mut data).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                    tracing::debug!("HTTP/3 stream ended: {e:#}");
                 }
-                send.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
-            }
-        };
-        let download = async {
-            while let Some(mut data) = recv.recv_data().await? {
-                writer.write_all_buf(&mut data).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
-            tracing::debug!("HTTP/3 stream ended: {e:#}");
+            });
+            Ok(io)
         }
-    });
-    Ok(io)
+        TunnelMode::PacketUp => {
+            let id = random_session_id();
+            let get_uri = uri_with_suffix(uri, &format!("/{id}"))?;
+            let mut get_stream = client.send_request(packet_get_request(&get_uri, opts)?).await?;
+            get_stream.finish().await?;
+            let response = get_stream.recv_response().await?;
+            check_response(&response)?;
+            let (_get_send, mut recv) = get_stream.split();
+            let (io, pipe) = tokio::io::duplex(BUFFER);
+            let base_uri = uri.clone();
+            let opts = opts.clone();
+            tokio::spawn(async move {
+                let _keep = (driver, endpoint);
+                let (mut reader, mut writer) = tokio::io::split(pipe);
+                let upload = async {
+                    let mut buf = vec![0u8; PACKET_UP_CHUNK];
+                    let mut seq: u64 = 0;
+                    loop {
+                        let n = reader.read(&mut buf).await?;
+                        let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
+                        let mut post = client
+                            .send_request(packet_post_request(&post_uri, &opts)?)
+                            .await?;
+                        if n > 0 {
+                            post.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+                        }
+                        post.finish().await?;
+                        let resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, post.recv_response())
+                            .await
+                            .context("HTTP/3 packet-up POST timed out")??;
+                        ensure!(
+                            resp.status() == StatusCode::OK,
+                            "HTTPS packet-up POST returned HTTP {}",
+                            resp.status()
+                        );
+                        if n == 0 {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        seq = seq.saturating_add(1);
+                    }
+                };
+                let download = async {
+                    while let Some(mut data) = recv.recv_data().await? {
+                        writer.write_all_buf(&mut data).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                if let Err(e) = tokio::select! { r = upload => r, r = download => r } {
+                    tracing::debug!("HTTP/3 packet-up ended: {e:#}");
+                }
+            });
+            Ok(io)
+        }
+    }
 }
 
+/// Connects to a `qshd` HTTPS tunnel endpoint at `https://<host>:<port><path>`.
+///
+/// - In [`Mode::Auto`], tries HTTP/3 over UDP first (splitting `QUIC_TIMEOUT`
+///   across resolved DNS addresses so HTTP/2 still gets a turn), then falls
+///   back to HTTP/2 over TCP.
+/// - In [`Mode::Quic`] or [`Mode::Tcp`], tries only HTTP/3 or HTTP/2, each
+///   attempt bounded by [`HANDSHAKE_TIMEOUT`].
+/// - Outer TLS is pinned to TLS 1.3 using WebPKI roots, or `ca` (`HTTPSCAFile`)
+///   when provided (validated via [`crate::platform::trusted_file`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect(
     host: &str,
     port: u16,
     path: &str,
     ca: Option<&Path>,
+    opts: &Options,
     mode: Mode,
     family: Family,
     bind: &Bind,
 ) -> Result<(DuplexStream, SocketAddr, &'static str)> {
     check_path(path)?;
+    if let Some(ua) = &opts.user_agent {
+        check_user_agent(ua)?;
+    }
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -357,9 +940,9 @@ pub(crate) async fn connect(
     let name = ServerName::try_from(host.to_owned())?;
     let mut roots = rustls::RootCertStore::empty();
     if let Some(file) = ca {
-        for cert in CertificateDer::pem_file_iter(file)
-            .with_context(|| format!("HTTPSCAFile {}", file.display()))?
-        {
+        let trusted = crate::platform::trusted_file(file)
+            .with_context(|| format!("HTTPSCAFile {}", file.display()))?;
+        for cert in CertificateDer::pem_reader_iter(std::io::BufReader::new(trusted)) {
             roots.add(cert?)?;
         }
         ensure!(!roots.is_empty(), "HTTPSCAFile contains no certificates");
@@ -390,7 +973,7 @@ pub(crate) async fn connect(
         for (index, &addr) in addrs.iter().enumerate() {
             let local = bind.local_for(&addr)?;
             let (version, result) = if proto == Mode::Quic {
-                let attempt = http3(addr, local, config.clone(), host, &uri);
+                let attempt = http3(addr, local, config.clone(), host, &uri, opts);
                 let result = if mode == Mode::Auto {
                     let remaining =
                         udp_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -405,13 +988,20 @@ pub(crate) async fn connect(
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
                 } else {
-                    attempt.await
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
                 };
                 ("HTTP/3", result)
             } else {
                 (
                     "HTTP/2",
-                    http2(addr, local, config.clone(), name.clone(), &uri).await,
+                    tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        http2(addr, local, config.clone(), name.clone(), &uri, opts),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP/2 timed out"))),
                 )
             };
             match result {
@@ -436,6 +1026,17 @@ mod tests {
         for addr in ["0.0.0.0:4422", "[::]:4422", "192.0.2.1:4422"] {
             assert!(check_backend(addr.parse().unwrap(), true, "/qshdpath").is_err());
         }
+    }
+
+    #[test]
+    fn mode_and_user_agent_validation() {
+        assert_eq!(TunnelMode::parse("stream-one").unwrap(), TunnelMode::StreamOne);
+        assert_eq!(TunnelMode::parse("packet-up").unwrap(), TunnelMode::PacketUp);
+        assert_eq!(TunnelMode::parse("xhttp").unwrap(), TunnelMode::PacketUp);
+        assert!(TunnelMode::parse("invalid").is_err());
+        assert!(check_user_agent("Mozilla/5.0").is_ok());
+        assert!(check_user_agent("").is_err());
+        assert!(check_user_agent("bad\r\nheader").is_err());
     }
 
     #[tokio::test]
@@ -465,7 +1066,7 @@ mod tests {
             let (resp, _) = client.send_request(req, true).unwrap();
             assert_eq!(resp.await.unwrap().status(), 404);
         }
-        let req = request(&"https://localhost/qsh".parse().unwrap()).unwrap();
+        let req = request(&"https://localhost/qsh".parse().unwrap(), &Options::default()).unwrap();
         let (resp, mut send) = client.send_request(req, false).unwrap();
         let resp = resp.await.unwrap();
         check_response(&resp).unwrap();
@@ -482,6 +1083,85 @@ mod tests {
         assert_eq!(
             resp.into_body().data().await.unwrap().unwrap(),
             &b"response"[..]
+        );
+    }
+
+    #[tokio::test]
+    async fn packet_up_orders_chunks_and_rejects_oversize() {
+        let tls =
+            crate::tls::server_config(&crate::keys::Identity::generate(), None, false).unwrap();
+        let backend = Backend::bind("127.0.0.1:0".parse().unwrap(), "/qsh".into(), Arc::new(tls))
+            .await
+            .unwrap();
+        let socket = TcpStream::connect(backend.addr).await.unwrap();
+        let (client, conn) = h2::client::handshake(socket).await.unwrap();
+        let _driver = Driver(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let opts = Options {
+            mode: TunnelMode::PacketUp,
+            user_agent: Some("Mozilla/5.0".into()),
+        };
+        let id = random_session_id();
+        let base: http::Uri = "https://localhost/qsh".parse().unwrap();
+
+        // Unknown session returns 404.
+        let bad_post = uri_with_suffix(&base, &format!("/{id}/0")).unwrap();
+        let (resp, _) = client
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(packet_post_request(&bad_post, &opts).unwrap(), true)
+            .unwrap();
+        assert_eq!(resp.await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // Open GET download stream.
+        let get_uri = uri_with_suffix(&base, &format!("/{id}")).unwrap();
+        let (get_resp, _) = client
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(packet_get_request(&get_uri, &opts).unwrap(), true)
+            .unwrap();
+        let get_resp = get_resp.await.unwrap();
+        check_response(&get_resp).unwrap();
+        let Incoming::Http(mut srv, _, ..) = backend.accept().await.unwrap() else {
+            panic!()
+        };
+
+        // Send seq=1 before seq=0: server must reassemble in order.
+        let post1 = uri_with_suffix(&base, &format!("/{id}/1")).unwrap();
+        let post0 = uri_with_suffix(&base, &format!("/{id}/0")).unwrap();
+        h2_post_chunk(&client, &post1, &opts, Bytes::from_static(b"world"))
+            .await
+            .unwrap();
+        h2_post_chunk(&client, &post0, &opts, Bytes::from_static(b"hello "))
+            .await
+            .unwrap();
+
+        let mut got = [0u8; 11];
+        srv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello world");
+
+        // Oversized POST body is rejected with 413.
+        let post_big = uri_with_suffix(&base, &format!("/{id}/2")).unwrap();
+        let err = h2_post_chunk(
+            &client,
+            &post_big,
+            &opts,
+            Bytes::from(vec![b'x'; MAX_PACKET_UP_CHUNK + 1]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("413"), "{err:#}");
+
+        // Server->client bytes stream over the GET response.
+        srv.write_all(b"from-server").await.unwrap();
+        assert_eq!(
+            get_resp.into_body().data().await.unwrap().unwrap(),
+            &b"from-server"[..]
         );
     }
 }

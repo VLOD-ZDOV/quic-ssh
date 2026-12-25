@@ -615,8 +615,9 @@ pub fn valid_user_name(name: &str) -> bool {
 
 pub async fn write_msg<W: AsyncWrite + Unpin + ?Sized, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
+    let len = u32::try_from(body.len()).context("message too large")?;
     let mut buf = Vec::with_capacity(body.len() + 4);
-    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&body);
     w.write_all(&buf).await?;
     w.flush().await?;

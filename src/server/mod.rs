@@ -347,7 +347,7 @@ fn host_certificate(cfg: &ServerConfig, host: &Identity) -> Option<Vec<u8>> {
 /// is worse than none, as they would turn away from a host they know.
 fn load_host_certificate(path: &std::path::Path, host: &Identity) -> Result<crate::keys::Cert> {
     use ssh_key::certificate::CertType;
-    let text = std::fs::read_to_string(path).context("cannot read")?;
+    let text = crate::platform::trusted_text(path).context("cannot read")?;
     let cert = crate::keys::Cert::from_openssh(text.trim()).context("cannot parse")?;
     crate::keys::key_allowed(cert.signature_key())?;
     if !cert.critical_options().is_empty() {

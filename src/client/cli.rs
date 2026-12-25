@@ -100,7 +100,7 @@ fn option_line(o: &str) -> Result<String, String> {
 }
 
 /// `-o` keywords only qsh knows (ssh stops at them).
-const QSH_ONLY_OPTIONS: [&str; 7] = ["HTTPSPath", "HTTPSCAFile", "LoopbackFallback", "PersistSession", "PredictiveEcho", "RequirePostQuantum", "RestoreSession"];
+const QSH_ONLY_OPTIONS: [&str; 9] = ["HTTPSPath", "HTTPSCAFile", "HTTPSMode", "HTTPSUserAgent", "LoopbackFallback", "PersistSession", "PredictiveEcho", "RequirePostQuantum", "RestoreSession"];
 
 /// Keywords the config parser carries out (lowercase).
 const APPLIED_OPTIONS: &[&str] = &[

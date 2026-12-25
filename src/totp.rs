@@ -71,8 +71,8 @@ pub fn verify(secret: &[u8], answer: &str, now: u64, used: Option<u64>) -> Optio
     let given: u32 = answer.parse().ok()?;
     let now = now / STEP;
     let mut found = None;
-    // Every candidate is computed, so timing does not tell which one matched.
-    for step in now.saturating_sub(WINDOW)..=now + WINDOW {
+    // For well-formed codes, every candidate is computed so timing does not tell which step matched.
+    for step in now.saturating_sub(WINDOW)..=now.saturating_add(WINDOW) {
         if code(secret, step) == given && used.is_none_or(|u| step > u) {
             found = Some(step);
         }

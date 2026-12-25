@@ -187,7 +187,11 @@ mod imp {
             let kind = i16::from_ne_bytes([e[0], e[1]]);
             (kind == USER_PROCESS || kind == DEAD_PROCESS) && &e[LINE] == line
         });
-        let at = slot.map_or(data.len() - data.len() % SIZE, |i| i * SIZE);
+        let at = match slot {
+            Some(i) => i * SIZE,
+            // Round up to the next record boundary so a short tail is skipped, not overwritten.
+            None => data.len().div_ceil(SIZE) * SIZE,
+        };
         f.seek(SeekFrom::Start(at as u64))?;
         f.write_all(rec)
     }

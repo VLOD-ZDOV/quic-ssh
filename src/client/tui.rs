@@ -160,7 +160,7 @@ struct Form {
     locked: bool,
 }
 
-const FORM_FIELDS: [&str; 9] = ["name", "host", "user", "port", "key file", "ssh opts", "groups", "transport", "no qshd"];
+const FORM_FIELDS: [&str; 9] = ["name", "host", "user", "port", "key file", "ssh opts", "groups", "transport", "fallback"];
 /// Form fields that are text.
 const TEXT_FIELDS: usize = 7;
 const PORT_FIELD: usize = 3;
@@ -777,21 +777,23 @@ impl App {
     }
 
     fn draw_title(&self, f: &mut Frame, area: Rect) {
-        let quic = self.hosts.iter().filter(|h| matches!(h.probe, Probe::Quic { .. })).count();
+        let with_qshd = self.hosts.iter().filter(|h| matches!(h.probe, Probe::Quic { .. } | Probe::Tcp { .. })).count();
         let probing = self.hosts.iter().filter(|h| h.probe == Probe::Pending).count();
         let tab = |name: &str, on: bool| {
-            if on { Span::styled(format!(" {name} "), Style::new().bold().black().on_white()) } else { Span::styled(format!(" {name} "), Style::new().fg(Color::DarkGray)) }
+            if on { Span::styled(format!(" {name} "), Style::new().bold().black().on_white()) } else { Span::styled(format!(" {name} "), Style::new().fg(Color::Gray)) }
         };
         let mut spans = vec![
             " qsh ".bold().black().on_cyan(),
             Span::raw(" "),
             tab(&format!("hosts {}", self.hosts.len()), self.view == View::Hosts),
+            Span::raw(" "),
             tab(&format!("history {}", self.state.history.len()), self.view == View::History),
+            Span::styled(" (Tab)", Style::new().fg(Color::DarkGray)),
             Span::raw("  "),
-            Span::styled(format!("{quic} with qshd"), Style::new().fg(Color::Green)),
+            Span::styled(format!("{with_qshd} with qshd"), Style::new().fg(Color::Green)),
         ];
         if probing > 0 {
-            spans.push(Span::styled(format!("  ·  checking {probing}…"), Style::new().fg(Color::DarkGray)));
+            spans.push(Span::styled(format!("  ·  checking {probing}…"), Style::new().fg(Color::Blue)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -836,9 +838,10 @@ impl App {
                 .collect(),
         };
         let name = if self.view == View::Hosts { "hosts" } else { "history" };
+        let total = if self.view == View::Hosts { self.hosts.len() } else { self.state.history.len() };
         let title = match &self.mode {
-            InputMode::Filter => format!(" {name}  /{}", text::with_cursor(&self.filter, self.back)),
-            _ if !self.filter.is_empty() => format!(" {name}  /{} ", self.filter),
+            InputMode::Filter => format!(" {name} ({}/{total})  /{}", visible.len(), text::with_cursor(&self.filter, self.back)),
+            _ if !self.filter.is_empty() => format!(" {name} ({}/{total})  /{} ", visible.len(), self.filter),
             _ => format!(" {name} "),
         };
         let list = List::new(items)
@@ -852,12 +855,24 @@ impl App {
 
     fn draw_details(&self, f: &mut Frame, area: Rect) {
         let Some(i) = self.current() else {
-            let hint = Paragraph::new(vec![
-                Line::raw(""),
-                Line::styled("  n  new connection", Style::new().fg(Color::DarkGray)),
-                Line::styled("  c  connect once to user@host", Style::new().fg(Color::DarkGray)),
-            ]);
-            f.render_widget(hint.block(Block::bordered().border_type(BorderType::Rounded)), area);
+            let lines = if !self.filter.is_empty() {
+                vec![
+                    Line::raw(""),
+                    Line::styled(format!("  No hosts match \"{}\"", self.filter), Style::new().fg(Color::Yellow)),
+                    Line::raw(""),
+                    Line::from(vec![Span::raw("  "), keycap("Esc"), Span::styled(" clear filter", Style::new().fg(Color::Gray))]),
+                ]
+            } else {
+                vec![
+                    Line::raw(""),
+                    Line::styled("  Get started:", Style::new().bold()),
+                    Line::raw(""),
+                    Line::from(vec![Span::raw("  "), keycap("n"), Span::styled(" add a saved connection", Style::new().fg(Color::Gray))]),
+                    Line::from(vec![Span::raw("  "), keycap("c"), Span::styled(" quick connect to user@host[:port]", Style::new().fg(Color::Gray))]),
+                    Line::from(vec![Span::raw("  "), keycap("?"), Span::styled(" show all shortcuts", Style::new().fg(Color::Gray))]),
+                ]
+            };
+            f.render_widget(Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(" details ")), area);
             return;
         };
         let h = &self.hosts[i];
@@ -868,38 +883,39 @@ impl App {
         let mut lines = Vec::new();
         let field = |name: &str, value: Span<'static>| Line::from(vec![Span::styled(format!("{name:<10}"), Style::new().fg(Color::DarkGray)), value]);
         if let Some(t) = &h.target {
-            lines.push(field("address", Span::raw(format!("{}@{}", t.user, t.host))));
+            lines.push(field("address", Span::styled(format!("{}@{}", t.user, t.host), Style::new().bold())));
         }
+        let prefs = self.state.prefs(&h.alias);
         let (_, color, label) = probe_badge(&h.probe);
         let status = match &h.probe {
-            Probe::Quic { port, .. } => format!("{label}  (udp {port})"),
-            Probe::Tcp { port, .. } => format!("{label}  (tcp {port}, UDP blocked?)"),
-            Probe::NoQshd => "no qshd".to_string(),
+            Probe::Quic { port, .. } => format!("{label}  (UDP {port})"),
+            Probe::Tcp { port, .. } => format!("{label}  (TCP {port}, UDP blocked?)"),
+            Probe::NoQshd if prefs.ssh_fallback => "no qshd (will use plain ssh)".to_string(),
+            Probe::NoQshd => "no qshd (ssh fallback off)".to_string(),
             Probe::Invalid(e) => e.clone(),
             Probe::Unchecked(why) => format!("not checked: {why}"),
             Probe::Pending => "checking…".to_string(),
         };
         let checked = h.checked_at.map(|t| format!("  · {}", ago(t, self.now))).unwrap_or_default();
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<10}", "qshd"), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("{:<10}", "status"), Style::new().fg(Color::DarkGray)),
             Span::styled(status, Style::new().fg(color)),
             Span::styled(checked, Style::new().fg(Color::DarkGray)),
         ]));
         if let Some(k) = h.key {
             let (text, color) = match k {
-                KeyState::Known => ("known, matches", Color::Green),
-                KeyState::Unknown => ("not seen yet (asked on connect)", Color::Yellow),
-                KeyState::Changed => ("CHANGED — possible MitM, refusing", Color::Red),
+                KeyState::Known => ("✓ known, matches", Color::Green),
+                KeyState::Unknown => ("? not seen yet (asked on connect)", Color::Yellow),
+                KeyState::Changed => ("⚠ CHANGED — possible MitM, refusing", Color::Red),
             };
             lines.push(field("host key", Span::styled(text, Style::new().fg(color))));
         }
         if let Some(flags) = h.target.as_ref().map(forward_flags).filter(|f| !f.is_empty()) {
             lines.push(field("forwards", Span::styled(flags, Style::new().fg(Color::Cyan))));
         }
-        let prefs = self.state.prefs(&h.alias);
         let via = match (prefs.transport.as_str(), prefs.ssh_fallback) {
-            (t, true) => format!("{t}, ssh if no qshd"),
-            (t, false) => format!("{t}, qsh only"),
+            (t, true) => format!("{t} · ssh if no qshd"),
+            (t, false) => format!("{t} · qsh only"),
         };
         lines.push(field("connect", Span::raw(via)));
         let member = groups::of(&self.groups, &h.alias);
@@ -910,11 +926,11 @@ impl App {
             lines.push(field("last used", Span::raw(ago(t, self.now))));
         }
         let source = match h.source {
-            Source::Saved => "saved here (e edit, d delete)",
-            Source::Config => "your config file (e: menu settings)",
+            Source::Saved => "saved here (editable)",
+            Source::Config => "config file (e edits menu settings)",
             Source::KnownHost => "known_hosts (e saves it here)",
         };
-        lines.push(field("from", Span::styled(source, Style::new().fg(Color::DarkGray))));
+        lines.push(field("source", Span::styled(source, Style::new().fg(Color::DarkGray))));
 
         match self.speed.as_ref().filter(|s| s.alias == h.alias) {
             Some(s) => {
@@ -933,7 +949,19 @@ impl App {
             }
             None => {
                 lines.push(Line::raw(""));
-                lines.push(Line::styled("⏎ connect   f port forwards   s speed test   p pair with a code", Style::new().fg(Color::DarkGray)));
+                let mut actions = vec![
+                    keycap("⏎"), Span::raw(" connect  "),
+                    keycap("f"), Span::raw(" forwards  "),
+                    keycap("s"), Span::raw(" speed  "),
+                    keycap("p"), Span::raw(" pair  "),
+                    keycap("e"), Span::raw(" edit"),
+                ];
+                if h.source == Source::Saved {
+                    actions.push(Span::raw("  "));
+                    actions.push(keycap("d"));
+                    actions.push(Span::raw(" delete"));
+                }
+                lines.push(Line::from(actions));
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             }
         }
@@ -942,80 +970,181 @@ impl App {
     fn draw_history_details(&self, f: &mut Frame, area: Rect) {
         let block = Block::bordered().border_type(BorderType::Rounded);
         let Some(i) = self.current() else {
-            f.render_widget(Paragraph::new("  no connections yet").block(block), area);
+            f.render_widget(Paragraph::new("  no connections yet").block(block.title(" history ")), area);
             return;
         };
         let e = &self.state.history[i];
         let saved = self.hosts.iter().any(|h| h.alias == e.dest && h.source != Source::KnownHost);
+        let mut actions = vec![keycap("⏎"), Span::raw(" connect again  ")];
+        if !saved {
+            actions.push(keycap("a"));
+            actions.push(Span::raw(" save as host  "));
+        }
+        actions.push(keycap("d"));
+        actions.push(Span::raw(" remove"));
         let lines = vec![
-            Line::from(vec![Span::styled("result    ", Style::new().fg(Color::DarkGray)), if e.ok { "connected".green() } else { "failed".red() }]),
+            Line::from(vec![Span::styled("result    ", Style::new().fg(Color::DarkGray)), if e.ok { "✓ connected".green() } else { "✗ failed".red() }]),
             Line::from(vec![Span::styled("when      ", Style::new().fg(Color::DarkGray)), Span::raw(ago(e.at, self.now))]),
             Line::raw(""),
-            Line::styled(
-                if saved { "⏎ connect again   d remove from history" } else { "⏎ connect again   a save as a connection   d remove" },
-                Style::new().fg(Color::DarkGray),
-            ),
+            Line::from(actions),
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(format!(" {} ", e.dest).bold())), area);
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect, wide: bool) {
-        let hint = match &self.mode {
-            InputMode::Filter => "type to filter · ⏎ done · Esc clear".to_string(),
-            InputMode::PairCode(code) => format!("pairing code from `qshd pair`: {}  (⏎ pair, Esc cancel)", text::with_cursor(code, self.back)),
-            InputMode::Quick(dest) => format!("connect once to user@host[:port]: {}  (⏎ go, Esc cancel)", text::with_cursor(dest, self.back)),
-            InputMode::Form(_) => "Tab next field · ←→ move or change · ⏎ save · Esc cancel".to_string(),
-            InputMode::Forwards(_) => "port forwards: pick what each one does".to_string(),
-            InputMode::Help => "any key closes".to_string(),
-            InputMode::ConfirmDelete(name) => format!("delete the saved connection {name}? y/n"),
+        let hint: Line<'static> = match &self.mode {
+            InputMode::Filter => Line::from(vec![
+                mode_badge("FILTER", Color::Cyan),
+                Span::raw(" type to filter (#group for a group)  "),
+                keycap("⏎"), Span::styled(" apply  ", Style::new().fg(Color::DarkGray)),
+                keycap("Esc"), Span::styled(" clear", Style::new().fg(Color::DarkGray)),
+            ]),
+            InputMode::PairCode(code) => Line::from(vec![
+                mode_badge("PAIR", Color::Magenta),
+                Span::raw(format!(" code from `qshd pair`: {}  ", text::with_cursor(code, self.back))),
+                keycap("⏎"), Span::styled(" pair  ", Style::new().fg(Color::DarkGray)),
+                keycap("Esc"), Span::styled(" cancel", Style::new().fg(Color::DarkGray)),
+            ]),
+            InputMode::Quick(dest) => Line::from(vec![
+                mode_badge("QUICK", Color::Cyan),
+                Span::raw(format!(" user@host[:port]: {}  ", text::with_cursor(dest, self.back))),
+                keycap("⏎"), Span::styled(" connect  ", Style::new().fg(Color::DarkGray)),
+                keycap("Esc"), Span::styled(" cancel", Style::new().fg(Color::DarkGray)),
+            ]),
+            InputMode::Form(_) => Line::from(vec![
+                keycap("Tab"), Span::styled(" next  ", Style::new().fg(Color::DarkGray)),
+                keycap("←→"), Span::styled(" move/change  ", Style::new().fg(Color::DarkGray)),
+                keycap("⏎"), Span::styled(" save  ", Style::new().fg(Color::DarkGray)),
+                keycap("Esc"), Span::styled(" cancel", Style::new().fg(Color::DarkGray)),
+            ]),
+            InputMode::Forwards(_) => Line::from(vec![
+                mode_badge("FORWARDS", Color::Cyan),
+                Span::styled(" configure port forwards for this host", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::Help => Line::styled("Press any key to close help", Style::new().fg(Color::Gray)),
+            InputMode::ConfirmDelete(name) => Line::from(vec![
+                mode_badge("DELETE", Color::Red),
+                Span::raw(format!(" remove saved host \"{name}\"?  ")),
+                keycap("y"), Span::styled(" yes  ", Style::new().fg(Color::Gray)),
+                keycap("n"), Span::styled(" cancel", Style::new().fg(Color::Gray)),
+            ]),
             InputMode::RunAll(cmd) => {
                 let n = self.visible().len();
                 let which = if self.filter.is_empty() { format!("ALL {n} hosts") } else { format!("the {n} hosts shown") };
-                format!("run on {which}: {}  (⏎ run, Esc cancel; / filters first)", text::with_cursor(cmd, self.back))
+                Line::from(vec![
+                    mode_badge("RUN ALL", Color::Yellow),
+                    Span::raw(format!(" run on {which}: {}  ", text::with_cursor(cmd, self.back))),
+                    keycap("⏎"), Span::styled(" run  ", Style::new().fg(Color::DarkGray)),
+                    keycap("Esc"), Span::styled(" cancel", Style::new().fg(Color::DarkGray)),
+                ])
             }
-            InputMode::Normal if wide => {
-                "⏎ connect · c once · n new · e edit · d delete · f forwards · Tab history · s speed · p pair · / find · x run on all · r refresh · ? keys · q quit"
-                    .to_string()
-            }
-            InputMode::Normal => "⏎ go · c once · n new · e edit · ? more keys · q quit".to_string(),
+            InputMode::Normal if self.view == View::History => hint_line(&[
+                ("⏎", "connect"),
+                ("a", "save"),
+                ("d", "remove"),
+                ("/", "find"),
+                ("Tab", "hosts"),
+                ("?", "more keys"),
+                ("q", "quit"),
+            ]),
+            InputMode::Normal if wide => hint_line(&[
+                ("⏎", "connect"),
+                ("n", "new"),
+                ("c", "quick"),
+                ("e", "edit"),
+                ("f", "forwards"),
+                ("/", "find"),
+                ("x", "run all"),
+                ("r", "refresh"),
+                ("Tab", "history"),
+                ("?", "more keys"),
+                ("q", "quit"),
+            ]),
+            InputMode::Normal => hint_line(&[
+                ("⏎", "connect"),
+                ("n", "new"),
+                ("c", "quick"),
+                ("?", "more keys"),
+                ("q", "quit"),
+            ]),
         };
-        let lines = vec![Line::styled(self.status.clone(), Style::new().fg(Color::Yellow)), Line::styled(hint, Style::new().fg(Color::DarkGray))];
+        let lines = vec![Line::styled(self.status.clone(), Style::new().fg(Color::Yellow)), hint];
         f.render_widget(Paragraph::new(lines), area);
     }
 }
 
-/// Every key of the menu, for narrow screens where the footer cannot list them.
-const HELP: [(&str, &str); 18] = [
-    ("⏎ → l", "connect (tap a selected row too)"),
-    ("↑↓ j k", "move"),
-    ("Tab h", "hosts / history"),
-    ("c", "connect once to user@host[:port]"),
-    ("n", "new connection"),
-    ("e", "edit (history: a saves it)"),
-    ("d", "delete a saved connection / history entry"),
-    ("f", "port forwards"),
-    ("s", "speed test"),
-    ("p", "pair with a code from `qshd pair`"),
-    ("/", "filter (#group: one group)"),
-    ("x", "run a command on the hosts shown"),
-    ("r", "check all hosts again"),
-    ("Home End", "first / last"),
-    ("Esc", "clear the filter, close, quit"),
-    ("q", "quit"),
-    ("?", "this list"),
-    ("Ctrl-C", "quit"),
+fn keycap(k: &'static str) -> Span<'static> {
+    Span::styled(k, Style::new().fg(Color::Cyan).bold())
+}
+
+fn mode_badge(label: &'static str, bg: Color) -> Span<'static> {
+    Span::styled(format!(" {label} "), Style::new().black().bg(bg).bold())
+}
+
+fn hint_line(items: &[(&'static str, &'static str)]) -> Line<'static> {
+    let mut spans = Vec::with_capacity(items.len() * 3);
+    for (i, (k, desc)) in items.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::new().fg(Color::DarkGray)));
+        }
+        spans.push(keycap(k));
+        spans.push(Span::styled(format!(" {desc}"), Style::new().fg(Color::Gray)));
+    }
+    Line::from(spans)
+}
+
+/// Every key of the menu, grouped for quick scanning (`?`).
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "Navigation",
+        &[
+            ("⏎ → l", "connect (or click selected row)"),
+            ("↑↓ j k", "move selection"),
+            ("Home End", "first / last item"),
+            ("Tab h", "switch Hosts / History"),
+            ("/", "filter hosts (#group for a group)"),
+            ("Esc", "clear filter / close / quit"),
+            ("q Ctrl-C", "quit"),
+        ],
+    ),
+    (
+        "Connections",
+        &[
+            ("n", "new saved connection"),
+            ("c", "quick connect to user@host[:port]"),
+            ("e", "edit host (History: a saves it)"),
+            ("d", "delete saved host / history entry"),
+            ("f", "port forwards"),
+        ],
+    ),
+    (
+        "Tools",
+        &[
+            ("s", "speed test"),
+            ("p", "pair with a code from `qshd pair`"),
+            ("x", "run a command on the hosts shown"),
+            ("r", "check all hosts again"),
+            ("?", "this help"),
+        ],
+    ),
 ];
 
 /// The list of keys as a centered popup.
 fn draw_help(f: &mut Frame, area: Rect) {
-    let lines: Vec<Line> = HELP
-        .iter()
-        .map(|(keys, what)| Line::from(vec![Span::styled(format!(" {keys:>9}  "), Style::new().fg(Color::Cyan)), Span::raw(*what)]))
-        .collect();
+    let mut lines = Vec::new();
+    for (idx, (section, entries)) in HELP_SECTIONS.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::styled(format!(" {section}"), Style::new().fg(Color::Yellow).bold()));
+        for (keys, what) in *entries {
+            lines.push(Line::from(vec![Span::styled(format!(" {keys:>9}  "), Style::new().fg(Color::Cyan).bold()), Span::raw(*what)]));
+        }
+    }
     let width = area.width.min(58);
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
-    let block = Block::bordered().border_type(BorderType::Rounded).title(" keys ".bold()).border_style(Style::new().fg(Color::Cyan));
+    let block = Block::bordered().border_type(BorderType::Rounded).title(" keyboard shortcuts ".bold()).border_style(Style::new().fg(Color::Cyan));
     f.render_widget(Clear, popup);
     f.render_widget(Paragraph::new(lines).block(block), popup);
 }
@@ -1054,22 +1183,28 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
         .enumerate()
         .map(|(i, (name, value))| {
             let focused = i == form.focus;
-            let label = Span::styled(format!("{name:>9}  "), Style::new().fg(if focused { Color::Cyan } else { Color::DarkGray }));
+            let marker = if focused { "▸ " } else { "  " };
+            let label = Span::styled(format!("{marker}{name:>8}  "), Style::new().fg(if focused { Color::Cyan } else { Color::DarkGray }));
             let style = match (focused, form.locked && i < FIRST_MENU_FIELD) {
                 (_, true) => Style::new().fg(Color::DarkGray),
                 (true, false) => Style::new().bold().bg(Color::Rgb(40, 60, 90)),
                 (false, false) => Style::new(),
             };
             let placeholder = match i {
+                0 => "e.g. prod",
+                1 => "hostname or IP",
+                2 => "default user",
                 PORT_FIELD => "4422 (default)",
+                4 => "auto (~/.ssh/id_*)",
                 OPTIONS_FIELD => "-L 8080:localhost:80 -D 1080 -A …",
+                6 => "e.g. web prod",
                 _ => "",
             };
             if value.is_empty() && !focused && !placeholder.is_empty() {
                 return Line::from(vec![label, Span::styled(placeholder, Style::new().fg(Color::DarkGray))]);
             }
             // Room inside the borders after the label and the cursor.
-            let room = (width as usize).saturating_sub(2 + 11 + 1).max(2);
+            let room = (width as usize).saturating_sub(2 + 12 + 1).max(2);
             let chars: Vec<char> = value.chars().collect();
             let shown: String = match (chars.len() > room, focused) {
                 // Typing: around the cursor.
@@ -1087,7 +1222,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
     });
     lines.push(match &form.error {
         Some(e) => Line::styled(e.clone(), Style::new().fg(Color::Red)),
-        None => Line::styled("Tab next · ←→ move or change · ⏎ save · Esc cancel", Style::new().fg(Color::DarkGray)),
+        None => hint_line(&[("Tab", "next"), ("←→", "move/change"), ("⏎", "save"), ("Esc", "cancel")]),
     });
     f.render_widget(Clear, popup);
     f.render_widget(Paragraph::new(lines).block(block), popup);
@@ -1095,7 +1230,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
 
 fn probe_badge(p: &Probe) -> (&'static str, Color, String) {
     match p {
-        Probe::Pending => ("◌", Color::Blue, String::new()),
+        Probe::Pending => ("◌", Color::Blue, "checking…".to_string()),
         Probe::Quic { handshake, .. } => ("●", Color::Green, format!("quic {}", fmt_ms(*handshake))),
         Probe::Tcp { handshake, .. } => ("●", Color::Yellow, format!("tcp {}", fmt_ms(*handshake))),
         Probe::NoQshd => ("○", Color::DarkGray, "ssh".to_string()),

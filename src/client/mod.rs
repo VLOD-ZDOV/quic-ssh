@@ -165,6 +165,8 @@ pub struct Target {
     /// A streaming HTTPS reverse proxy carrying the normal qsh TLS session.
     pub https_path: Option<String>,
     pub https_ca_file: Option<PathBuf>,
+    pub https_mode: transport::https::TunnelMode,
+    pub https_user_agent: Option<String>,
     /// `SendEnv` patterns and `SetEnv` variables for sessions.
     pub send_env: Vec<String>,
     pub set_env: Vec<(String, String)>,
@@ -432,6 +434,14 @@ impl Target {
         let expand = |f: &str| tokens.expand(f).map_err(|e| ConfigError(e.to_string()));
         let identity_files = cfg.identity_files.iter().map(|f| expand(f)).collect::<Result<_, _>>()?;
         let https_ca_file = cfg.https_ca_file.as_deref().map(expand).transpose()?;
+        let https_mode = match cfg.https_mode.as_deref() {
+            Some(m) => transport::https::TunnelMode::parse(m).map_err(|e| ConfigError(e.to_string()))?,
+            None => transport::https::TunnelMode::StreamOne,
+        };
+        if let Some(ua) = &cfg.https_user_agent {
+            transport::https::check_user_agent(ua).map_err(|e| ConfigError(e.to_string()))?;
+        }
+        let https_user_agent = cfg.https_user_agent;
         let known_hosts_file = cfg.user_known_hosts_file.as_deref().map(expand).transpose()?;
         let global = cfg.global_known_hosts_files.clone().unwrap_or_else(|| vec![GLOBAL_KNOWN_HOSTS.to_string()]);
         let mut known_hosts_read_also = cfg.more_known_hosts_files.iter().filter(|f| !f.eq_ignore_ascii_case("none"))
@@ -536,6 +546,8 @@ impl Target {
             proxy_command: cfg.proxy_command,
             https_path,
             https_ca_file,
+            https_mode,
+            https_user_agent,
             send_env: cfg.send_env,
             set_env: cfg.set_env.iter().filter_map(|e| e.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             remote_command: cfg.remote_command,
@@ -789,9 +801,13 @@ async fn open_any(target: &Target, opts: &ConnectOptions, tls: &HashMap<u16, rus
     if let Some(path) = &target.https_path {
         if via.is_some() { bail!("HTTPS through a jump host is unsupported"); }
         let attempt = async {
+            let https_opts = transport::https::Options {
+                mode: target.https_mode,
+                user_agent: target.https_user_agent.clone(),
+            };
             let (stream, addr, version) = transport::https::connect(
                 &target.host, target.port, path, target.https_ca_file.as_deref(),
-                opts.transport, target.family, &target.bind,
+                &https_opts, opts.transport, target.family, &target.bind,
             ).await?;
             let mut conn = transport::connect_stream(stream, tls[&target.port].clone(), addr).await?;
             conn.set_http_transport(version);
@@ -1215,11 +1231,21 @@ async fn login_once(target: &Target, opts: &ConnectOptions, via: Option<&Conn>, 
         // A qshd older than 2.0 fails the handshake; it looks like no qshd at all.
         // A new error, not "unreachable": --full must not hand the host to ssh.
         Err(e) if target.require_post_quantum => {
-            bail!("RequirePostQuantum is on: only a qshd with the post-quantum key exchange (2.0 or newer) is connected to: {e:#}");
+            let msg = format!("RequirePostQuantum is on: only a qshd with the post-quantum key exchange (2.0 or newer) is connected to: {e:#}");
+            if opts.resume.is_some() {
+                return Err(LoginRefused(msg).into());
+            }
+            bail!("{msg}");
         }
         Err(e) => return Err(e),
     };
-    verify_host_key(&conn, target, opts).await?;
+    if let Err(e) = verify_host_key(&conn, target, opts).await {
+        conn.close().await;
+        if opts.resume.is_some() {
+            return Err(LoginRefused(format!("{e:#}")).into());
+        }
+        return Err(e);
+    }
     let hidden = hidden.contains(&conn.remote_addr().port()) && !std::ptr::eq(own, &throwaway);
     let tls_id = if hidden { &throwaway } else { own };
     let (mut send, mut recv) = conn.open_bi().await?;

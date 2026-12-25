@@ -905,7 +905,9 @@ fn config_lines(t: &Target) -> String {
     }
     if let Some(path) = &t.https_path {
         line("httpspath", path);
+        line("httpsmode", &t.https_mode.as_str());
         if let Some(ca) = &t.https_ca_file { line("httpscafile", &ca.display().to_string()); }
+        if let Some(ua) = &t.https_user_agent { line("httpsuseragent", ua); }
     }
     if let Some(c) = &t.proxy_command {
         line("proxycommand", c);
@@ -968,9 +970,19 @@ fn save_connection(name: &str, dest: &str, a: &SshArgs, target: &Target) -> Resu
     if let Some(path) = &target.https_path {
         entry.options.retain(|line| {
             let key = line.split([' ', '=', '\t']).next().unwrap_or("");
-            !key.eq_ignore_ascii_case("httpspath") && !key.eq_ignore_ascii_case("httpscafile")
+            !key.eq_ignore_ascii_case("httpspath")
+                && !key.eq_ignore_ascii_case("httpscafile")
+                && !key.eq_ignore_ascii_case("httpsmode")
+                && !key.eq_ignore_ascii_case("httpsuseragent")
         });
         entry.options.insert(0, format!("HTTPSPath {path}"));
+        if target.https_mode != qsh::transport::HttpsMode::StreamOne {
+            entry.options.insert(0, format!("HTTPSMode {}", target.https_mode.as_str()));
+        }
+        if let Some(ua) = &target.https_user_agent {
+            if ua.contains('"') { bail!("cannot save HTTPSUserAgent with a double quote"); }
+            entry.options.insert(0, format!("HTTPSUserAgent \"{ua}\""));
+        }
         if let Some(ca) = &target.https_ca_file {
             let name = ca.to_str().context("cannot save non-UTF-8 HTTPSCAFile")?;
             if name.contains('"') { bail!("cannot save HTTPSCAFile with a double quote"); }
