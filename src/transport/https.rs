@@ -1127,7 +1127,7 @@ mod tests {
             .unwrap();
         let get_resp = get_resp.await.unwrap();
         check_response(&get_resp).unwrap();
-        let Incoming::Http(mut srv, _, ..) = backend.accept().await.unwrap() else {
+        let Incoming::Http(mut srv, ..) = backend.accept().await.unwrap() else {
             panic!()
         };
 
