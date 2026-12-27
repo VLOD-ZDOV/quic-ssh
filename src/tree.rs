@@ -597,7 +597,7 @@ mod meta_tests {
             format!("{len}{body}")
         };
         let pax = record("size", "1024");
-        for kind in [b'x', b'g'] {
+        for kind in *b"xg" {
             let mut data = header(kind, "pax", pax.len() as u64).as_bytes().to_vec();
             data.extend_from_slice(pax.as_bytes());
             data.resize(data.len().div_ceil(512) * 512, 0);

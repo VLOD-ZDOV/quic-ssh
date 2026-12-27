@@ -1348,10 +1348,12 @@ mod tests {
 
     #[test]
     fn minimal_serialization_roundtrips_with_match_blocks() {
-        let mut cfg = ServerConfig::default();
-        cfg.totp = Totp::Required;
-        cfg.permit_root_login = PermitRootLogin::No;
-        cfg.matches.push(preset_sftp_jail());
+        let cfg = ServerConfig {
+            totp: Totp::Required,
+            permit_root_login: PermitRootLogin::No,
+            matches: vec![preset_sftp_jail()],
+            ..Default::default()
+        };
 
         let text = serialize_minimal(&cfg).unwrap();
         assert!(text.contains("totp = \"required\""), "{text}");
@@ -1369,8 +1371,7 @@ mod tests {
     #[test]
     fn renders_tabs_and_live_danger_badge() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = ServerConfig::default();
-        cfg.permit_empty_passwords = true;
+        let cfg = ServerConfig { permit_empty_passwords: true, ..Default::default() };
         let mut app = App::new(cfg, dir.path().join("config.toml"));
         let screen = render(&mut app, 110, 26);
         assert!(screen.contains("qshd ui"), "{screen}");
@@ -1391,8 +1392,7 @@ mod tests {
     fn save_creates_private_user_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsh").join("qshd.toml");
-        let mut cfg = ServerConfig::default();
-        cfg.totp = Totp::Required;
+        let cfg = ServerConfig { totp: Totp::Required, ..Default::default() };
         let mut app = App::new(cfg, path.clone());
         app.save().unwrap();
         #[cfg(unix)]
