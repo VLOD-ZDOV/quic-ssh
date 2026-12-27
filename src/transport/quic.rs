@@ -11,6 +11,9 @@ use super::{Conn, Inner, RecvHalf, SendHalf, EXPORTER_LABEL};
 pub struct QuicConn {
     /// Client-owned endpoint; `None` on the server, where the listener owns it.
     endpoint: Option<Endpoint>,
+    /// Explicit `-b`/`-B` bind address, if any; `migrate()` must stay on it
+    /// rather than leaking traffic onto another interface.
+    local_bind: Option<SocketAddr>,
     conn: quinn::Connection,
 }
 
@@ -60,7 +63,7 @@ pub fn server_endpoint(tls: Arc<rustls::ServerConfig>, addr: SocketAddr, alive: 
     Ok(Endpoint::server(cfg, addr)?)
 }
 
-fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection) -> Result<Conn> {
+fn finish(endpoint: Option<Endpoint>, local_bind: Option<SocketAddr>, conn: quinn::Connection) -> Result<Conn> {
     // Read only this completed handshake, even when many dials race.
     let data = conn.handshake_data()
         .and_then(|d| d.downcast::<quinn_proto::crypto::rustls::HandshakeData>().ok())
@@ -75,7 +78,7 @@ fn finish(endpoint: Option<Endpoint>, conn: quinn::Connection) -> Result<Conn> {
         .map_err(|_| anyhow::anyhow!("TLS exporter failed"))?;
     let remote = conn.remote_address();
     let local_ip = conn.local_ip();
-    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, conn }), peer_key, exporter, remote, local_ip, hops: Vec::new(), server_version: 3, host_cert, post_quantum })
+    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, local_bind, conn }), peer_key, exporter, remote, local_ip, hops: Vec::new(), server_version: 3, host_cert, post_quantum })
 }
 
 /// `local`: the address to send from (`-b`/`-B`); any if `None`.
@@ -90,12 +93,12 @@ pub async fn connect(tls: Arc<rustls::ClientConfig>, addr: SocketAddr, local: Op
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport_config(false, None));
     let conn = endpoint.connect_with(cfg, addr, crate::tls::SERVER_NAME)?.await?;
-    finish(Some(endpoint), conn)
+    finish(Some(endpoint), local, conn)
 }
 
 pub async fn accept(incoming: quinn::Incoming) -> Result<Conn> {
     let conn = incoming.await.context("quic handshake failed")?;
-    finish(None, conn)
+    finish(None, None, conn)
 }
 
 impl QuicConn {
@@ -141,6 +144,20 @@ impl QuicConn {
         self.conn.set_max_concurrent_bi_streams(VarInt::from_u32(super::MAX_STREAMS));
     }
 
+    /// Rebinds the client QUIC endpoint to a fresh local UDP socket so QUIC
+    /// connection migration (RFC 9000) can recover across Wi-Fi / VPN / IP
+    /// changes without tearing down the session or forwards.
+    pub fn migrate(&self) -> bool {
+        let Some(endpoint) = &self.endpoint else { return false };
+        let bind: SocketAddr = match self.local_bind {
+            Some(local) => local,
+            None if self.conn.remote_address().is_ipv4() => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            None => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let Ok(sock) = std::net::UdpSocket::bind(bind) else { return false };
+        endpoint.rebind(sock).is_ok()
+    }
+
     pub async fn close(&self) {
         self.conn.close(VarInt::from_u32(0), b"bye");
         if let Some(endpoint) = &self.endpoint {
@@ -168,4 +185,22 @@ async fn concurrent_handshakes_report_their_own_group() {
     let both = async { tokio::try_join!(pair(current), pair(legacy)) };
     let results = tokio::time::timeout(std::time::Duration::from_secs(10), both).await.unwrap().unwrap();
     assert_eq!(results, ((true, true), (false, false)));
+}
+
+#[tokio::test]
+async fn migrate_preserves_pinned_local_bind() {
+    use crate::{keys::Identity, tls};
+
+    let srv_cfg = Arc::new(tls::server_config(&Identity::generate(), None, false).unwrap());
+    let endpoint = server_endpoint(srv_cfg, (Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+    let cli_cfg = Arc::new(tls::client_config(&Identity::generate()).unwrap());
+    let local: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+    let incoming = async { accept(endpoint.accept().await.unwrap()).await };
+    let (client, _server) = tokio::try_join!(connect(cli_cfg, endpoint.local_addr().unwrap(), Some(local)), incoming).unwrap();
+    assert!(client.migrate());
+    if let Inner::Quic(q) = &client.inner {
+        assert_eq!(q.endpoint.as_ref().unwrap().local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    } else {
+        panic!("expected QUIC");
+    }
 }

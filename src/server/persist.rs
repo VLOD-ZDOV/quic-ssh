@@ -192,12 +192,14 @@ impl Sessions {
         sess.agent.clone()
     }
 
-    /// Whether `token` is a live session of user `uid`.
-    pub fn owns(&self, token: &[u8], uid: u32) -> bool {
+    /// Whether `token` is a live session of user `uid` with matching key
+    /// restrictions (so a restricted key's token cannot skip 2FA for another key).
+    pub fn owns(&self, token: &[u8], uid: u32, restrictions: &Restrictions) -> bool {
         let Ok(token) = Token::try_from(token) else { return false };
         let mut map = self.map.lock().unwrap();
         self.drop_old_holds(&mut map);
-        map.sessions.get(&token).map(|s| s.uid).or(map.holds.get(&token).map(|h| h.uid)) == Some(uid)
+        map.sessions.get(&token).is_some_and(|s| s.uid == uid && &s.restrictions == restrictions)
+            || map.holds.get(&token).is_some_and(|h| h.uid == uid && &h.restrictions == restrictions)
     }
 
     fn drop_old_holds(&self, map: &mut Map) {
@@ -426,7 +428,7 @@ impl Sessions {
                     loop {
                         let wait = {
                             let mut out = sess.out.lock().unwrap();
-                            out.waiting = out.attached && out.end() - out.sent >= READ_AHEAD;
+                            out.waiting = out.attached && out.end().saturating_sub(out.sent) >= READ_AHEAD;
                             out.waiting
                         };
                         if !wait {
@@ -558,7 +560,7 @@ impl Sessions {
             let from = received.saturating_add(out.skew).min(out.end());
             let lost = from < out.start;
             if lost {
-                out.skew += out.start - from;
+                out.skew = out.skew.saturating_add(out.start.saturating_sub(from));
             }
             out.sent = from.max(out.start);
             (out.generation, lost)
@@ -671,7 +673,11 @@ impl Sessions {
                     Ok(Some(ClientMsg::Typed { data, .. })) => sess.send_input(Input::Data(data)),
                     Ok(Some(ClientMsg::Resize { cols, rows })) => sess.send_input(Input::Resize { cols, rows }),
                     Ok(Some(ClientMsg::StdinEof)) => {}
-                    Ok(Some(ClientMsg::Compress)) => asked.store(true, Ordering::Relaxed),
+                    Ok(Some(ClientMsg::Compress)) => {
+                        if cfg!(feature = "compress") {
+                            asked.store(true, Ordering::Relaxed);
+                        }
+                    }
                     Ok(Some(ClientMsg::Shown(n))) => {
                         hangs_up = true;
                         sess.pacing.shown(n);

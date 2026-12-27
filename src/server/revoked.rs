@@ -214,29 +214,44 @@ fn parse_krl(data: &[u8]) -> Result<Revoked> {
                             }
                         }
                         0x21 => {
-                            let (lo, hi) = (d.u64()?, d.u64()?);
-                            certs.serials.push(lo..=hi);
+                            if d.done() {
+                                bail!("empty serial range section");
+                            }
+                            while !d.done() {
+                                let (lo, hi) = (d.u64()?, d.u64()?);
+                                if lo > hi {
+                                    bail!("inverted serial range {lo}..={hi}");
+                                }
+                                certs.serials.push(lo..=hi);
+                            }
                         }
                         0x22 => {
                             let offset = d.u64()?;
                             // An mpint: big-endian, bit 0 is the last byte's lowest bit.
                             let bits = d.string()?;
-                            if bits.len() * 8 > MAX_BITMAP_BITS {
+                            if !d.done() {
+                                bail!("trailing data in serial bitmap section");
+                            }
+                            if bits.len().saturating_mul(8) > MAX_BITMAP_BITS {
                                 bail!("serial bitmap too large");
                             }
                             // Runs of set bits become one range each.
                             let mut run: Option<RangeInclusive<u64>> = None;
                             for (i, byte) in bits.iter().rev().enumerate() {
                                 for bit in 0..8 {
+                                    let set = byte & (1 << bit) != 0;
+                                    if !set {
+                                        certs.serials.extend(run.take());
+                                        continue;
+                                    }
                                     let n = offset.checked_add((i * 8 + bit) as u64).context("serial overflow")?;
-                                    match (byte & (1 << bit) != 0, run.take()) {
-                                        (true, Some(r)) if *r.end() + 1 == n => run = Some(*r.start()..=n),
-                                        (true, Some(r)) => {
+                                    match run.take() {
+                                        Some(r) if r.end().checked_add(1) == Some(n) => run = Some(*r.start()..=n),
+                                        Some(r) => {
                                             certs.serials.push(r);
                                             run = Some(n..=n);
                                         }
-                                        (true, None) => run = Some(n..=n),
-                                        (false, r) => certs.serials.extend(r),
+                                        None => run = Some(n..=n),
                                     }
                                 }
                             }
@@ -339,8 +354,10 @@ mod tests {
         let mut certs = string(&blob(&key(9)));
         certs.extend(string(b""));
         certs.extend(section(0x20, &[7u64.to_be_bytes(), 100u64.to_be_bytes()].concat()));
-        certs.extend(section(0x21, &[1000u64.to_be_bytes(), 2000u64.to_be_bytes()].concat()));
+        certs.extend(section(0x21, &[1000u64.to_be_bytes(), 2000u64.to_be_bytes(), 3000u64.to_be_bytes(), 3010u64.to_be_bytes()].concat()));
         certs.extend(section(0x22, &[50u64.to_be_bytes().to_vec(), string(&[0b0000_0101, 0])].concat()));
+        // Bitmap reaching u64::MAX must not overflow on trailing zero bits or adjacent run check.
+        certs.extend(section(0x22, &[(u64::MAX - 1).to_be_bytes().to_vec(), string(&[0b0000_0011])].concat()));
         certs.extend(section(0x23, &string(b"stolen laptop")));
         krl.extend(section(1, &certs));
         let list = Revoked::parse(&krl).unwrap();
@@ -350,8 +367,21 @@ mod tests {
         assert!(!list.revoked(&Offered::Key(key(4))));
         let c = &list.certs[0];
         let serial = |n: u64| c.serials.iter().any(|r| r.contains(&n));
-        // Bitmap 0x0500 from offset 50: bits 8 and 10.
-        for (n, revoked) in [(7, true), (100, true), (1500, true), (2001, false), (58, true), (60, true), (59, false), (50, false)] {
+        // Bitmap 0x0500 from offset 50: bits 8 and 10; second 0x21 range 3000..=3010; u64::MAX-1..=u64::MAX.
+        for (n, revoked) in [
+            (7, true),
+            (100, true),
+            (1500, true),
+            (2001, false),
+            (3005, true),
+            (3011, false),
+            (58, true),
+            (60, true),
+            (59, false),
+            (50, false),
+            (u64::MAX - 1, true),
+            (u64::MAX, true),
+        ] {
             assert_eq!(serial(n), revoked, "serial {n}");
         }
         assert!(c.key_ids.contains("stolen laptop"));

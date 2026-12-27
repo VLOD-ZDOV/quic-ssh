@@ -180,6 +180,12 @@ impl KnownHosts {
     /// (`qsh multi` to new hosts) never mix; starts a new line if the file
     /// does not end with one.
     pub fn add(&self, id: &str, key: PublicKey) -> Result<()> {
+        if id.is_empty()
+            || id.starts_with(['@', '#'])
+            || id.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
+        {
+            bail!("invalid host identifier {id:?} for known_hosts");
+        }
         // `UserKnownHostsFile none`: nothing is kept, as with ssh's /dev/null.
         let Some(path) = &self.path else { return Ok(()) };
         if let Some(dir) = path.parent() {
@@ -373,5 +379,9 @@ mod tests {
         assert_eq!(kh.lookup("[mixed.example]:2222").unwrap(), Some(a));
         assert!(names_match(&hash_name("Old.Example"), "Old.Example"));
         assert!(names_match(&h, "Example.COM"));
+        // Unsafe identifiers that would inject markers, comments, or extra hosts are refused.
+        for bad in ["", "@cert-authority", "#comment", "a,b", "a b", "a\nb"] {
+            assert!(kh.add(bad, a).is_err(), "{bad:?}");
+        }
     }
 }

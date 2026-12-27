@@ -25,7 +25,9 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::mpsc;
 
+mod copy;
 mod forwards;
+mod snippets;
 mod text;
 
 use super::groups::{self, Groups};
@@ -40,6 +42,8 @@ const SPEED_SECONDS: Duration = Duration::from_secs(5);
 /// Top of the speedometer scale (log scale from 0).
 const GAUGE_MAX_MBPS: f64 = 1000.0;
 const TRANSPORTS: [&str; 3] = ["auto", "quic", "tcp"];
+const HTTPS_MODES: [&str; 3] = ["auto", "stream-one", "packet-up"];
+const INSTALL_URL: &str = "https://github.com/VLOD-ZDOV/quic-ssh/releases/latest/download/install.sh";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Probe {
@@ -153,14 +157,30 @@ struct Form {
     groups: String,
     transport: usize,
     fallback: bool,
+    record: bool,
+    https_path: String,
+    https_mode: usize,
     focus: usize,
     error: Option<String>,
     /// A host from the user's own config files: only the menu's settings
-    /// (groups, transport, ssh fallback) can change here, never the config itself.
+    /// (groups, transport, ssh fallback, record) can change here, never the config itself.
     locked: bool,
 }
 
-const FORM_FIELDS: [&str; 9] = ["name", "host", "user", "port", "key file", "ssh opts", "groups", "transport", "fallback"];
+const FORM_FIELDS: [&str; 12] = [
+    "name",
+    "host",
+    "user",
+    "port",
+    "key file",
+    "ssh opts",
+    "groups",
+    "transport",
+    "fallback",
+    "record",
+    "https",
+    "h-mode",
+];
 /// Form fields that are text.
 const TEXT_FIELDS: usize = 7;
 const PORT_FIELD: usize = 3;
@@ -169,6 +189,9 @@ const OPTIONS_FIELD: usize = 5;
 const FIRST_MENU_FIELD: usize = 6;
 const TRANSPORT_FIELD: usize = 7;
 const FALLBACK_FIELD: usize = 8;
+const RECORD_FIELD: usize = 9;
+const HTTPS_PATH_FIELD: usize = 10;
+const HTTPS_MODE_FIELD: usize = 11;
 
 impl Form {
     fn new() -> Form {
@@ -183,6 +206,9 @@ impl Form {
             groups: String::new(),
             transport: 0,
             fallback: true,
+            record: false,
+            https_path: String::new(),
+            https_mode: 0,
             focus: 0,
             error: None,
             locked: false,
@@ -192,14 +218,26 @@ impl Form {
     fn with_prefs(mut self, p: &Prefs) -> Form {
         self.transport = TRANSPORTS.iter().position(|t| *t == p.transport).unwrap_or(0);
         self.fallback = p.ssh_fallback;
+        self.record = p.record;
         self
     }
 
-    /// A form for `user@host[:port]` (from the history or quick connect).
+    /// A form for `user@host[:port]` or `https://[user@]host[:port]/path`
+    /// (from the history or quick connect).
     fn from_dest(dest: &str) -> Form {
-        let (user, rest) = match dest.rsplit_once('@') {
+        let (rest, https_path) = match dest.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")) {
+            Some(_) => {
+                let after = &dest[8..];
+                match after.find('/') {
+                    Some(i) => (&after[..i], after[i..].to_string()),
+                    None => (after, String::new()),
+                }
+            }
+            None => (dest, String::new()),
+        };
+        let (user, rest) = match rest.rsplit_once('@') {
             Some((u, r)) => (u.to_string(), r),
-            None => (String::new(), dest),
+            None => (String::new(), rest),
         };
         let (host, port) = match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
             Some((h, p)) => (h.to_string(), p.trim_start_matches(':').to_string()),
@@ -209,7 +247,7 @@ impl Form {
             },
         };
         let name = host.split('.').next().unwrap_or_default().replace(':', "-");
-        Form { name, host, user, port, ..Form::new() }
+        Form { name, host, user, port, https_path, ..Form::new() }
     }
 
     /// A form for editing a host from any source.
@@ -234,7 +272,19 @@ impl Form {
             f.user = s.user.unwrap_or_default();
             f.port = s.port.map(|p| p.to_string()).unwrap_or_default();
             f.key = s.identity.unwrap_or_default();
-            f.options = saved::flags_from_options(&s.options);
+            let mut rest = Vec::new();
+            for opt in &s.options {
+                let (k, v) = opt.split_once(char::is_whitespace).unwrap_or((opt, ""));
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("httpspath") {
+                    f.https_path = v.to_string();
+                } else if k.eq_ignore_ascii_case("httpsmode") {
+                    f.https_mode = HTTPS_MODES.iter().position(|m| m.eq_ignore_ascii_case(v)).unwrap_or(0);
+                } else {
+                    rest.push(opt.clone());
+                }
+            }
+            f.options = saved::flags_from_options(&rest);
         } else if let Some(t) = &h.target {
             f.host = t.host.clone();
             f.user = t.user.clone();
@@ -242,6 +292,9 @@ impl Form {
                 f.port = t.port.to_string();
             }
             f.key = t.identity_files.first().map(|p| p.display().to_string()).unwrap_or_default();
+            if let Some(p) = &t.https_path {
+                f.https_path = p.clone();
+            }
             // Shown only: they come from the config file (maybe from `Host *`).
             if f.locked {
                 f.options = forward_flags(t);
@@ -251,7 +304,7 @@ impl Form {
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {
-        if self.locked && self.focus < FIRST_MENU_FIELD {
+        if self.locked && !(FIRST_MENU_FIELD..HTTPS_PATH_FIELD).contains(&self.focus) {
             return None;
         }
         match self.focus {
@@ -262,6 +315,7 @@ impl Form {
             2 => Some(&mut self.user),
             3 => Some(&mut self.port),
             4 => Some(&mut self.key),
+            HTTPS_PATH_FIELD => Some(&mut self.https_path),
             _ => None,
         }
     }
@@ -283,10 +337,19 @@ impl Form {
             None => None,
             Some(p) => Some(p.parse::<u16>().ok().filter(|&p| p > 0).ok_or("port: a number from 1 to 65535")?),
         };
-        let options = saved::options_from_flags(&self.options).map_err(|e| format!("ssh opts: {e:#}"))?;
+        let mut options = saved::options_from_flags(&self.options).map_err(|e| format!("ssh opts: {e:#}"))?;
+        if let Some(hp) = opt(&self.https_path) {
+            crate::transport::https::check_path(&hp).map_err(|e| format!("https: {e}"))?;
+            options.push(format!("HTTPSPath {hp}"));
+            if self.https_mode != 0 {
+                options.push(format!("HTTPSMode {}", HTTPS_MODES[self.https_mode]));
+            }
+        } else if self.https_mode != 0 {
+            options.push(format!("HTTPSMode {}", HTTPS_MODES[self.https_mode]));
+        }
         let saved = Saved { name: self.name.trim().to_string(), host: self.host.trim().to_string(), user: opt(&self.user), port, identity: opt(&self.key), options };
         saved.validate().map_err(|e| e.to_string())?;
-        Ok((saved, Prefs { transport: TRANSPORTS[self.transport].to_string(), ssh_fallback: self.fallback }))
+        Ok((saved, Prefs { transport: TRANSPORTS[self.transport].to_string(), ssh_fallback: self.fallback, record: self.record }))
     }
 }
 
@@ -304,9 +367,16 @@ enum InputMode {
     Quick(String),
     Form(Box<Form>),
     ConfirmDelete(String),
+    ConfirmInstall(String),
+    ConfirmForget(String),
     /// A command for every host shown.
     RunAll(String),
+    /// Visual local file picker for `u` (switches to `Copy` on `:` or `m`).
+    CopyPicker(Box<copy::Picker>),
+    /// Quick `qsh cp` for the selected host: `local [remote]` or `:remote local`.
+    Copy(String),
     Forwards(Box<forwards::Panel>),
+    Snippets(Box<snippets::Panel>),
     /// The list of keys (`?`).
     Help,
 }
@@ -327,8 +397,16 @@ enum Action {
     Refresh,
     Save(Box<Form>),
     Delete(String),
+    /// Install qshd on a host via plain SSH.
+    InstallQshd(String),
+    /// Forget a host's saved key from known_hosts.
+    ForgetKey(String),
     /// Run a command on these hosts (`qsh multi`).
     RunAll(String, Vec<String>),
+    /// Copy a file to or from a host (`qsh cp <src> <dst>`).
+    Copy(String, String),
+    /// Save updated snippets list to disk.
+    SaveSnippets(Vec<super::snippets::Snippet>, Option<(String, Vec<String>)>),
 }
 
 struct App {
@@ -541,6 +619,67 @@ impl App {
                     Action::None
                 }
             },
+            InputMode::CopyPicker(picker) => match picker.on_key(k) {
+                copy::Outcome::Stay => Action::None,
+                copy::Outcome::Close => {
+                    self.mode = InputMode::Normal;
+                    Action::None
+                }
+                copy::Outcome::Upload(src, dst) => {
+                    self.mode = InputMode::Normal;
+                    Action::Copy(src, dst)
+                }
+                copy::Outcome::Manual(prefill) => {
+                    self.mode = InputMode::Copy(prefill);
+                    self.back = 0;
+                    Action::None
+                }
+            },
+            InputMode::Snippets(panel) => {
+                let outcome = panel.on_key(k);
+                if outcome == snippets::Outcome::Stay {
+                    return Action::None;
+                }
+                let InputMode::Snippets(panel) = std::mem::replace(&mut self.mode, InputMode::Normal) else { unreachable!() };
+                let run = match outcome {
+                    snippets::Outcome::RunOne(cmd) => Some((cmd, vec![panel.alias.clone()])),
+                    snippets::Outcome::RunAll(cmd) => {
+                        let dests: Vec<String> = self.visible().iter().map(|&i| self.hosts[i].alias.clone()).filter(|a| !a.starts_with('-')).collect();
+                        (!dests.is_empty()).then_some((cmd, dests))
+                    }
+                    _ => None,
+                };
+                if panel.changed {
+                    return Action::SaveSnippets(panel.list, run);
+                }
+                match run {
+                    Some((cmd, dests)) => Action::RunAll(cmd, dests),
+                    None => Action::None,
+                }
+            }
+            InputMode::Copy(line) => match k.code {
+                KeyCode::Esc => {
+                    self.mode = InputMode::Normal;
+                    Action::None
+                }
+                KeyCode::Enter => {
+                    let line = std::mem::take(line);
+                    self.mode = InputMode::Normal;
+                    let Some(i) = self.current_host() else { return Action::None };
+                    let alias = self.hosts[i].alias.clone();
+                    match parse_copy_input(&alias, &line) {
+                        Some((src, dst)) => Action::Copy(src, dst),
+                        None => {
+                            self.status = "copy: enter `local [remote]` or `:remote local`".into();
+                            Action::None
+                        }
+                    }
+                }
+                key => {
+                    text::edit(line, &mut self.back, key);
+                    Action::None
+                }
+            },
             InputMode::PairCode(code) | InputMode::Quick(code) => match k.code {
                 KeyCode::Esc => {
                     self.mode = InputMode::Normal;
@@ -562,7 +701,7 @@ impl App {
                 }
             },
             InputMode::Form(form) => {
-                let last = FORM_FIELDS.len() - 1;
+                let last = if form.locked { RECORD_FIELD } else { FORM_FIELDS.len() - 1 };
                 match k.code {
                     KeyCode::Esc => self.mode = InputMode::Normal,
                     KeyCode::Tab | KeyCode::Down => {
@@ -587,6 +726,11 @@ impl App {
                         form.transport = (form.transport + step) % TRANSPORTS.len();
                     }
                     KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus == FALLBACK_FIELD => form.fallback = !form.fallback,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus == RECORD_FIELD => form.record = !form.record,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus == HTTPS_MODE_FIELD && !form.locked => {
+                        let step = if k.code == KeyCode::Left { HTTPS_MODES.len() - 1 } else { 1 };
+                        form.https_mode = (form.https_mode + step) % HTTPS_MODES.len();
+                    }
                     key => {
                         if let Some(t) = form.text_mut() {
                             let typed = matches!(key, KeyCode::Char(_));
@@ -633,6 +777,16 @@ impl App {
                 let name = name.clone();
                 self.mode = InputMode::Normal;
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) { Action::Delete(name) } else { Action::None }
+            }
+            InputMode::ConfirmInstall(name) => {
+                let name = name.clone();
+                self.mode = InputMode::Normal;
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) { Action::InstallQshd(name) } else { Action::None }
+            }
+            InputMode::ConfirmForget(name) => {
+                let name = name.clone();
+                self.mode = InputMode::Normal;
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) { Action::ForgetKey(name) } else { Action::None }
             }
             InputMode::Normal => self.on_normal_key(k),
         }
@@ -740,6 +894,37 @@ impl App {
                 self.mode = InputMode::Help;
                 Action::None
             }
+            KeyCode::Char('u') if self.view == View::Hosts && self.current_host().is_some() => {
+                if let Some(i) = self.current_host() {
+                    let alias = self.hosts[i].alias.clone();
+                    let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    self.mode = InputMode::CopyPicker(Box::new(copy::Picker::new(&alias, dir)));
+                    self.back = 0;
+                    self.status.clear();
+                }
+                Action::None
+            }
+            KeyCode::Char('S') if self.view == View::Hosts => {
+                if let Some(i) = self.current_host() {
+                    let alias = self.hosts[i].alias.clone();
+                    let list = home_dir().map(|h| super::snippets::load(&h)).unwrap_or_else(|_| super::snippets::defaults());
+                    let shown = self.visible().len();
+                    self.mode = InputMode::Snippets(Box::new(snippets::Panel::new(&alias, shown, list)));
+                }
+                Action::None
+            }
+            KeyCode::Char('i') if self.view == View::Hosts => {
+                if let Some(i) = self.current_host() {
+                    self.mode = InputMode::ConfirmInstall(self.hosts[i].alias.clone());
+                }
+                Action::None
+            }
+            KeyCode::Char('F') if self.view == View::Hosts => {
+                if let Some(i) = self.current_host() {
+                    self.mode = InputMode::ConfirmForget(self.hosts[i].alias.clone());
+                }
+                Action::None
+            }
             KeyCode::Char('x') if self.view == View::Hosts && !self.visible().is_empty() => {
                 self.mode = InputMode::RunAll(String::new());
                 Action::None
@@ -768,9 +953,11 @@ impl App {
             View::History => self.draw_history_details(f, detail_area),
         }
         self.draw_footer(f, footer, wide);
-        match &self.mode {
+        match &mut self.mode {
             InputMode::Form(form) => draw_form(f, area, form, self.back),
             InputMode::Forwards(panel) => panel.draw(f, area),
+            InputMode::Snippets(panel) => panel.draw(f, area),
+            InputMode::CopyPicker(picker) => picker.draw(f, area),
             InputMode::Help => draw_help(f, area),
             _ => {}
         }
@@ -813,6 +1000,9 @@ impl App {
             }
         }
         spans.push(Span::styled(format!("  {label}"), Style::new().fg(color)));
+        if let Some(tag) = active_session_tag(h) {
+            spans.push(Span::styled(format!("  {tag}"), Style::new().fg(Color::Cyan).bold()));
+        }
         if h.key == Some(KeyState::Changed) {
             spans.push(Span::styled("  KEY CHANGED", Style::new().fg(Color::Red).bold()));
         }
@@ -909,13 +1099,25 @@ impl App {
                 KeyState::Changed => ("⚠ CHANGED — possible MitM, refusing", Color::Red),
             };
             lines.push(field("host key", Span::styled(text, Style::new().fg(color))));
+            if k == KeyState::Changed {
+                lines.push(field(
+                    "hint",
+                    Span::styled("server reinstalled? press F to reset saved key", Style::new().fg(Color::Yellow)),
+                ));
+            }
+        }
+        if let Some(t) = h.target.as_ref().filter(|t| t.https_path.is_some()) {
+            let hp = t.https_path.as_deref().unwrap_or_default();
+            lines.push(field("https", Span::styled(format!("{hp} ({})", t.https_mode.as_str()), Style::new().fg(Color::Cyan))));
         }
         if let Some(flags) = h.target.as_ref().map(forward_flags).filter(|f| !f.is_empty()) {
             lines.push(field("forwards", Span::styled(flags, Style::new().fg(Color::Cyan))));
         }
-        let via = match (prefs.transport.as_str(), prefs.ssh_fallback) {
-            (t, true) => format!("{t} · ssh if no qshd"),
-            (t, false) => format!("{t} · qsh only"),
+        let via = match (prefs.transport.as_str(), prefs.ssh_fallback, prefs.record) {
+            (t, true, true) => format!("{t} · ssh if no qshd · recording on"),
+            (t, false, true) => format!("{t} · qsh only · recording on"),
+            (t, true, false) => format!("{t} · ssh if no qshd"),
+            (t, false, false) => format!("{t} · qsh only"),
         };
         lines.push(field("connect", Span::raw(via)));
         let member = groups::of(&self.groups, &h.alias);
@@ -951,11 +1153,22 @@ impl App {
                 lines.push(Line::raw(""));
                 let mut actions = vec![
                     keycap("⏎"), Span::raw(" connect  "),
+                    keycap("u"), Span::raw(" copy  "),
                     keycap("f"), Span::raw(" forwards  "),
                     keycap("s"), Span::raw(" speed  "),
                     keycap("p"), Span::raw(" pair  "),
                     keycap("e"), Span::raw(" edit"),
                 ];
+                if h.probe == Probe::NoQshd {
+                    actions.push(Span::raw("  "));
+                    actions.push(keycap("i"));
+                    actions.push(Span::raw(" install qshd"));
+                }
+                if h.key == Some(KeyState::Changed) {
+                    actions.push(Span::raw("  "));
+                    actions.push(keycap("F"));
+                    actions.push(Span::raw(" reset key"));
+                }
                 if h.source == Source::Saved {
                     actions.push(Span::raw("  "));
                     actions.push(keycap("d"));
@@ -1027,6 +1240,32 @@ impl App {
                 Span::raw(format!(" remove saved host \"{name}\"?  ")),
                 keycap("y"), Span::styled(" yes  ", Style::new().fg(Color::Gray)),
                 keycap("n"), Span::styled(" cancel", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::ConfirmInstall(name) => Line::from(vec![
+                mode_badge("INSTALL", Color::Green),
+                Span::raw(format!(" install qshd on \"{name}\" via SSH?  ")),
+                keycap("y"), Span::styled(" yes  ", Style::new().fg(Color::Gray)),
+                keycap("n"), Span::styled(" cancel", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::ConfirmForget(name) => Line::from(vec![
+                mode_badge("FORGET KEY", Color::Yellow),
+                Span::raw(format!(" remove saved host key for \"{name}\"?  ")),
+                keycap("y"), Span::styled(" yes  ", Style::new().fg(Color::Gray)),
+                keycap("n"), Span::styled(" cancel", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::CopyPicker(_) => Line::from(vec![
+                mode_badge("UPLOAD", Color::Green),
+                Span::styled(" pick a local file to upload, or press : to download / m for manual", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::Snippets(_) => Line::from(vec![
+                mode_badge("SNIPPETS", Color::Yellow),
+                Span::styled(" run saved commands on one host or all shown hosts", Style::new().fg(Color::Gray)),
+            ]),
+            InputMode::Copy(line) => Line::from(vec![
+                mode_badge("COPY", Color::Green),
+                Span::raw(format!(" local [remote] or :remote local: {}  ", text::with_cursor(line, self.back))),
+                keycap("⏎"), Span::styled(" copy  ", Style::new().fg(Color::DarkGray)),
+                keycap("Esc"), Span::styled(" cancel", Style::new().fg(Color::DarkGray)),
             ]),
             InputMode::RunAll(cmd) => {
                 let n = self.visible().len();
@@ -1121,6 +1360,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
         "Tools",
         &[
             ("s", "speed test"),
+            ("u", "upload/download files (picker or qsh cp)"),
+            ("S", "saved command snippets"),
+            ("i", "install qshd on host via SSH"),
+            ("F", "forget / reset host key"),
             ("p", "pair with a code from `qshd pair`"),
             ("x", "run a command on the hosts shown"),
             ("r", "check all hosts again"),
@@ -1176,6 +1419,9 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
         form.groups.clone(),
         format!("‹ {} ›", TRANSPORTS[form.transport]),
         if form.fallback { "[x] use plain ssh".into() } else { "[ ] fail".into() },
+        if form.record { "[x] save .cast".into() } else { "[ ] off".into() },
+        form.https_path.clone(),
+        format!("‹ {} ›", HTTPS_MODES[form.https_mode]),
     ];
     let mut lines: Vec<Line> = FORM_FIELDS
         .iter()
@@ -1183,9 +1429,10 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
         .enumerate()
         .map(|(i, (name, value))| {
             let focused = i == form.focus;
+            let locked_field = form.locked && !(FIRST_MENU_FIELD..HTTPS_PATH_FIELD).contains(&i);
             let marker = if focused { "▸ " } else { "  " };
             let label = Span::styled(format!("{marker}{name:>8}  "), Style::new().fg(if focused { Color::Cyan } else { Color::DarkGray }));
-            let style = match (focused, form.locked && i < FIRST_MENU_FIELD) {
+            let style = match (focused, locked_field) {
                 (_, true) => Style::new().fg(Color::DarkGray),
                 (true, false) => Style::new().bold().bg(Color::Rgb(40, 60, 90)),
                 (false, false) => Style::new(),
@@ -1194,10 +1441,11 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
                 0 => "e.g. prod",
                 1 => "hostname or IP",
                 2 => "default user",
-                PORT_FIELD => "4422 (default)",
+                PORT_FIELD => if form.https_path.is_empty() { "4422 (default)" } else { "443 (HTTPS default)" },
                 4 => "auto (~/.ssh/id_*)",
                 OPTIONS_FIELD => "-L 8080:localhost:80 -D 1080 -A …",
                 6 => "e.g. web prod",
+                HTTPS_PATH_FIELD => "/qshdpath (optional, Cloudflare/Caddy)",
                 _ => "",
             };
             if value.is_empty() && !focused && !placeholder.is_empty() {
@@ -1206,9 +1454,10 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
             // Room inside the borders after the label and the cursor.
             let room = (width as usize).saturating_sub(2 + 12 + 1).max(2);
             let chars: Vec<char> = value.chars().collect();
+            let is_text = i < TEXT_FIELDS || i == HTTPS_PATH_FIELD;
             let shown: String = match (chars.len() > room, focused) {
                 // Typing: around the cursor.
-                (_, true) if i < TEXT_FIELDS => text::window(&value, back, room),
+                (_, true) if is_text => text::window(&value, back, room),
                 (false, _) => value,
                 (true, _) => chars[..room - 1].iter().copied().chain(std::iter::once('…')).collect(),
             };
@@ -1216,7 +1465,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, back: usize) {
         })
         .collect();
     lines.push(if form.locked {
-        Line::styled("address … ssh opts: change them in your config file", Style::new().fg(Color::DarkGray))
+        Line::styled("address, ssh opts, https: edit in your config file", Style::new().fg(Color::DarkGray))
     } else {
         Line::raw("")
     });
@@ -1237,6 +1486,46 @@ fn probe_badge(p: &Probe) -> (&'static str, Color, String) {
         Probe::Invalid(_) => ("✗", Color::Red, "invalid".to_string()),
         Probe::Unchecked(_) => ("·", Color::DarkGray, "not checked".to_string()),
     }
+}
+
+/// Parses `local [remote]` (upload) or `:remote [local]` (download) for `alias`.
+fn parse_copy_input(alias: &str, input: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    match parts.as_slice() {
+        [only] if only.starts_with(':') => {
+            let remote = only.trim_start_matches(':');
+            (!remote.is_empty()).then(|| (format!("{alias}:{remote}"), ".".to_string()))
+        }
+        [local] => Some(((*local).to_string(), format!("{alias}:"))),
+        [src, dst] if src.starts_with(':') => {
+            let remote = src.trim_start_matches(':');
+            (!remote.is_empty()).then(|| (format!("{alias}:{remote}"), (*dst).to_string()))
+        }
+        [local, remote] => Some(((*local).to_string(), format!("{alias}:{remote}"))),
+        _ => None,
+    }
+}
+
+/// Live indicator when a host has an active ControlMaster socket or a detached
+/// RestoreSession claim on disk.
+fn active_session_tag(h: &Host) -> Option<&'static str> {
+    let t = h.target.as_ref()?;
+    #[cfg(unix)]
+    if t.sharing.path.as_ref().is_some_and(|p| p.exists()) {
+        return Some("⚡live");
+    }
+    if let Ok(home) = home_dir() {
+        let key = super::control::connection_hash(&t.host, t.port, &t.user);
+        let dir = crate::keys::qsh_dir(&home).join("sessions");
+        if std::fs::read_dir(dir).ok().is_some_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name().to_str().is_some_and(|n| n.strip_prefix(&key).is_some_and(|r| r.starts_with('.')))
+            })
+        }) {
+            return Some("↻resume");
+        }
+    }
+    None
 }
 
 fn fmt_ms(d: Duration) -> String {
@@ -1544,9 +1833,87 @@ fn session_args(opts: &ConnectOptions, prefs: &Prefs, dest: &str) -> Vec<String>
         args.push("--transport".into());
         args.push(prefs.transport.clone());
     }
+    if prefs.record {
+        if let Some(path) = recording_path(dest) {
+            args.push("--record".into());
+            args.push(path);
+        }
+    }
     // A host named `keygen`, `cp` or `-x` is a host, not a tool or an option.
     args.push("--".into());
     args.push(dest.to_string());
+    args
+}
+
+/// Destination `.cast` path for recorded TUI sessions (`~/.config/qsh/recordings/`).
+fn recording_path(dest: &str) -> Option<String> {
+    let home = home_dir().ok()?;
+    let dir = crate::keys::qsh_dir(&home).join("recordings");
+    let _ = crate::keys::create_private_dir(&dir);
+    let safe: String = dest.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+    Some(dir.join(format!("{safe}-{}.cast", now())).display().to_string())
+}
+
+/// Splits an alias like `192.0.2.1:2222` or `[2001:db8::1]:2222` (from
+/// `known_hosts`) into `(host, Some(port))`. Plain aliases return `(alias, None)`.
+fn split_host_port(alias: &str) -> (&str, Option<u16>) {
+    if let Some((h, p)) = alias.strip_prefix('[').and_then(|r| r.split_once("]:")) {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h, Some(port));
+        }
+    } else if let Some((h, p)) = alias.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h, Some(port));
+            }
+        }
+    }
+    (alias, None)
+}
+
+/// Shell-agnostic `ssh` arguments to install `qshd` on `alias`.
+/// Uses `sh -c '...'` with no backslashes or nested quotes so it works
+/// whether the remote user's login shell is bash, zsh, fish, dash, or csh.
+fn ssh_install_args(alias: &str) -> Vec<String> {
+    let cmd = format!(
+        "sh -c 'if command -v curl >/dev/null 2>&1; then curl -fsSL {INSTALL_URL} | sh -s -- --server --service --defaults; elif command -v wget >/dev/null 2>&1; then wget -qO- {INSTALL_URL} | sh -s -- --server --service --defaults; else echo qsh install needs curl or wget >&2; exit 1; fi'"
+    );
+    let (host, port) = split_host_port(alias);
+    let mut args = vec!["-t".into()];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.extend(["--".into(), host.to_string(), cmd]);
+    args
+}
+
+/// Builds `qsh cp` arguments preserving menu connection preferences (`-i`,
+/// `--full`, `--transport`, and `-p` when a `known_hosts` alias carries `:port`).
+fn copy_args(opts: &ConnectOptions, prefs: &Prefs, alias: &str, src: &str, dst: &str) -> Vec<String> {
+    let (host, port) = split_host_port(alias);
+    let rewrite = |s: &str| {
+        if port.is_some() {
+            if let Some(rest) = s.strip_prefix(alias).and_then(|r| r.strip_prefix(':')) {
+                return format!("{host}:{rest}");
+            }
+        }
+        s.to_string()
+    };
+    let mut args = vec!["cp".to_string()];
+    args.extend(child_flags(opts));
+    if prefs.ssh_fallback {
+        args.push("--full".into());
+    }
+    if prefs.transport != "auto" {
+        args.push("--transport".into());
+        args.push(prefs.transport.clone());
+    }
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.extend(["--".into(), rewrite(src), rewrite(dst)]);
     args
 }
 
@@ -1558,7 +1925,7 @@ fn save_form(app: &mut App, form: &Form) -> Result<String> {
     let member = form.group_list().map_err(anyhow::Error::msg)?;
     if form.locked {
         let name = form.original.clone().unwrap_or_else(|| form.name.clone());
-        let prefs = Prefs { transport: TRANSPORTS[form.transport].to_string(), ssh_fallback: form.fallback };
+        let prefs = Prefs { transport: TRANSPORTS[form.transport].to_string(), ssh_fallback: form.fallback, record: form.record };
         if member != groups::of(&app.groups, &name) {
             app.groups = groups::update(&home, &name, None, &member)?.0;
         }
@@ -1709,11 +2076,21 @@ pub async fn run(opts: ConnectOptions) -> Result<i32> {
                     Action::None
                 }
             },
+            Action::SaveSnippets(list, then) => {
+                if let Err(e) = super::snippets::save(&home, &list) {
+                    app.status = format!("cannot save snippets: {e:#}");
+                }
+                if let Some((cmd, dests)) = then {
+                    Action::RunAll(cmd, dests)
+                } else {
+                    Action::None
+                }
+            }
             a => a,
         };
         match action {
             // Turned into the others above.
-            Action::None | Action::Connect(_) | Action::SaveForwards { .. } => {}
+            Action::None | Action::Connect(_) | Action::SaveForwards { .. } | Action::SaveSnippets(_, _) => {}
             Action::Quit => break Ok(0),
             Action::Refresh => {
                 app.hosts = load_hosts();
@@ -1736,6 +2113,33 @@ pub async fn run(opts: ConnectOptions) -> Result<i32> {
                 }
                 Err(e) => app.status = format!("cannot delete: {e:#}"),
             },
+            Action::InstallQshd(alias) => {
+                leave();
+                eprintln!("Installing qshd on {alias} via SSH…");
+                let args = ssh_install_args(&alias);
+                let status = tokio::process::Command::new("ssh").args(&args).status().await;
+                wait_for_enter();
+                terminal = enter()?;
+                app.status = match status {
+                    Ok(s) if s.success() => format!("qshd installed on {alias} — re-checking…"),
+                    Ok(s) => format!("install on {alias} failed ({s})"),
+                    Err(e) => format!("cannot run ssh: {e}"),
+                };
+                start_probes(&mut app, Some(&alias), true, &tx, &probe_key);
+            }
+            Action::ForgetKey(alias) => {
+                let res = Target::parse(&alias, None, true).and_then(|t| super::forget(&t));
+                match res {
+                    Ok((0, _)) => app.status = format!("{alias} had no saved host key"),
+                    Ok((n, _)) => {
+                        app.status = format!("removed {n} saved host key(s) for {alias} — re-checking…");
+                        app.state.probes.remove(&alias);
+                        dirty = true;
+                        start_probes(&mut app, Some(&alias), true, &tx, &probe_key);
+                    }
+                    Err(e) => app.status = format!("cannot forget key for {alias}: {e:#}"),
+                }
+            }
             Action::ConnectWith(dest, extra) => {
                 leave();
                 let prefs = app.state.prefs(&dest);
@@ -1754,10 +2158,30 @@ pub async fn run(opts: ConnectOptions) -> Result<i32> {
                 dirty = true;
                 app.status = match status {
                     Ok(s) if s.success() => format!("session to {dest} ended"),
+                    Ok(s) if s.code() == Some(255) => {
+                        format!("connection to {dest} failed — if access denied, run `qshd pair` on server and press p")
+                    }
                     Ok(s) => format!("session to {dest} ended ({s})"),
                     Err(e) => format!("cannot start session: {e}"),
                 };
                 start_probes(&mut app, Some(&dest), true, &tx, &probe_key);
+            }
+            Action::Copy(src, dst) => {
+                leave();
+                let alias = app.current_host().map(|i| app.hosts[i].alias.clone()).unwrap_or_default();
+                let prefs = app.state.prefs(&alias);
+                let args = copy_args(&opts, &prefs, &alias, &src, &dst);
+                let status = run_child(&args).await;
+                let ok = status.as_ref().is_ok_and(|s| s.success());
+                if !ok {
+                    wait_for_enter();
+                }
+                terminal = enter()?;
+                app.status = match status {
+                    Ok(s) if s.success() => format!("copied {src} -> {dst}"),
+                    Ok(s) => format!("copy failed ({s})"),
+                    Err(e) => format!("cannot run qsh cp: {e}"),
+                };
             }
             Action::RunAll(cmd, dests) => {
                 leave();
@@ -2003,7 +2427,7 @@ mod tests {
         assert_eq!(form.group_list().unwrap(), ["web", "prod"]);
         let (saved, prefs) = form.result().unwrap();
         assert_eq!(saved, Saved { name: "box".into(), host: "192.0.2.5".into(), user: Some("admin".into()), port: Some(2222), identity: None, options: vec!["LocalForward 8080 localhost:80".into(), "ForwardAgent yes".into()] });
-        assert_eq!(prefs, Prefs { transport: "quic".into(), ssh_fallback: false });
+        assert_eq!(prefs, Prefs { transport: "quic".into(), ssh_fallback: false, record: false });
     }
 
     #[test]
@@ -2143,10 +2567,20 @@ mod tests {
     fn session_arguments_follow_preferences() {
         let opts = ConnectOptions::default();
         assert_eq!(session_args(&opts, &Prefs::default(), "box"), ["--full", "--", "box"]);
-        let p = Prefs { transport: "tcp".into(), ssh_fallback: false };
+        let p = Prefs { transport: "tcp".into(), ssh_fallback: false, record: false };
         assert_eq!(session_args(&opts, &p, "box"), ["--transport", "tcp", "--", "box"]);
         // A host named like a tool stays a host.
         assert_eq!(session_args(&opts, &p, "keygen").last().map(String::as_str), Some("keygen"));
+    }
+
+    #[test]
+    fn quick_copy_input_parsing() {
+        assert_eq!(parse_copy_input("box", "a.txt"), Some(("a.txt".into(), "box:".into())));
+        assert_eq!(parse_copy_input("box", "a.txt /tmp/b.txt"), Some(("a.txt".into(), "box:/tmp/b.txt".into())));
+        assert_eq!(parse_copy_input("box", ":remote.log ./"), Some(("box:remote.log".into(), "./".into())));
+        assert_eq!(parse_copy_input("box", ":remote.log"), Some(("box:remote.log".into(), ".".into())));
+        assert_eq!(parse_copy_input("box", ""), None);
+        assert_eq!(parse_copy_input("box", ":"), None);
     }
 
     #[test]
@@ -2155,5 +2589,149 @@ mod tests {
         assert!((dial_fraction(GAUGE_MAX_MBPS) - 1.0).abs() < 1e-9);
         assert!(dial_fraction(10.0) > 0.3 && dial_fraction(10.0) < 0.4);
         assert_eq!(dial_fraction(1e9), 1.0);
+    }
+
+    #[test]
+    fn ssh_install_args_is_shell_agnostic() {
+        let args = ssh_install_args("prod");
+        assert_eq!(&args[..3], ["-t", "--", "prod"]);
+        let cmd = &args[3];
+        assert!(cmd.starts_with("sh -c '") && cmd.ends_with('\''), "{cmd}");
+        let inner = &cmd["sh -c '".len()..cmd.len() - 1];
+        // Fish treats backslash as an escape inside single quotes, and nested
+        // single quotes break every shell: neither may appear inside the script.
+        assert!(!inner.contains('\\') && !inner.contains('\''), "{inner}");
+        assert!(inner.contains("--server --service --defaults"));
+
+        // known_hosts alias with :port passes `-p` to ssh instead of host:port.
+        let with_port = ssh_install_args("192.0.2.5:2222");
+        assert_eq!(&with_port[..5], ["-t", "-p", "2222", "--", "192.0.2.5"]);
+        let v6_port = ssh_install_args("[2001:db8::1]:2222");
+        assert_eq!(&v6_port[..5], ["-t", "-p", "2222", "--", "2001:db8::1"]);
+    }
+
+    #[test]
+    fn copy_args_preserves_prefs_and_known_host_port() {
+        let opts = ConnectOptions::default();
+        let prefs = Prefs { transport: "tcp".into(), ssh_fallback: true, record: false };
+        let args = copy_args(&opts, &prefs, "192.0.2.5:2222", "a.txt", "192.0.2.5:2222:");
+        assert_eq!(args, ["cp", "--full", "--transport", "tcp", "-p", "2222", "--", "a.txt", "192.0.2.5:"]);
+    }
+
+    #[test]
+    fn history_https_url_saves_into_form_cleanly() {
+        let f = Form::from_dest("https://alice@site.example:8443/qshdpath");
+        assert_eq!((f.name.as_str(), f.host.as_str(), f.user.as_str(), f.port.as_str(), f.https_path.as_str()), ("site", "site.example", "alice", "8443", "/qshdpath"));
+        let (saved, _) = f.result().unwrap();
+        assert!(saved.options.contains(&"HTTPSPath /qshdpath".to_string()));
+    }
+
+    #[test]
+    fn install_and_forget_key_confirmations() {
+        let mut app = sample();
+        app.hosts[0].key = Some(KeyState::Changed);
+        let screen = render(&mut app, 110, 26);
+        assert!(screen.contains("press F to reset saved key"), "{screen}");
+        assert!(screen.contains("reset key"), "{screen}");
+        app.on_event(key(KeyCode::Char('F')));
+        assert_eq!(app.on_event(key(KeyCode::Char('y'))), Action::ForgetKey("alpha".into()));
+
+        // Select beta (Probe::NoQshd).
+        app.on_event(key(KeyCode::Down));
+        let screen = render(&mut app, 110, 26);
+        assert!(screen.contains("install qshd"), "{screen}");
+        app.on_event(key(KeyCode::Char('i')));
+        assert_eq!(app.on_event(key(KeyCode::Char('y'))), Action::InstallQshd("beta".into()));
+    }
+
+    #[test]
+    fn forwards_panel_presets() {
+        let mut app = sample();
+        app.on_event(key(KeyCode::Char('f')));
+        // Preset 2: one-key SOCKS5 proxy on 1080.
+        app.on_event(key(KeyCode::Char('2')));
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("SOCKS proxy here on 1080"), "{screen}");
+        // Preset 1: opens pre-filled local 8080 draft; Enter twice adds it.
+        app.on_event(key(KeyCode::Char('1')));
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Enter));
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("here 8080  →  localhost:8080"), "{screen}");
+        // Preset 3: opens pre-filled remote 8080 draft; Enter twice adds it.
+        app.on_event(key(KeyCode::Char('3')));
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Enter));
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("server 8080  →  localhost:8080"), "{screen}");
+    }
+
+    #[test]
+    fn form_https_and_record_fields() {
+        let mut app = sample();
+        app.on_event(key(KeyCode::Char('n')));
+        typing(&mut app, "cf");
+        app.on_event(key(KeyCode::Tab));
+        typing(&mut app, "ssh.example.com");
+        // Advance to record (field 9).
+        for _ in 0..8 {
+            app.on_event(key(KeyCode::Tab));
+        }
+        app.on_event(key(KeyCode::Char(' '))); // record = true
+        // Advance to https path (field 10).
+        app.on_event(key(KeyCode::Tab));
+        typing(&mut app, "badpath");
+        assert_eq!(app.on_event(key(KeyCode::Enter)), Action::None, "must start with /");
+        for _ in 0..7 {
+            app.on_event(key(KeyCode::Backspace));
+        }
+        typing(&mut app, "/secret");
+        // Advance to https mode (field 11).
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Right)); // stream-one
+        app.on_event(key(KeyCode::Right)); // packet-up
+        let Action::Save(form) = app.on_event(key(KeyCode::Enter)) else { panic!("not saved") };
+        let (saved, prefs) = form.result().unwrap();
+        assert!(prefs.record);
+        assert!(saved.options.contains(&"HTTPSPath /secret".to_string()));
+        assert!(saved.options.contains(&"HTTPSMode packet-up".to_string()));
+    }
+
+    #[test]
+    fn copy_picker_uploads_and_falls_back_to_manual() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), b"hi").unwrap();
+        let mut app = sample();
+        app.mode = InputMode::CopyPicker(Box::new(copy::Picker::new("alpha", dir.path().to_path_buf())));
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("hello.txt"), "{screen}");
+        // Entry 0 is "..", entry 1 is "hello.txt".
+        app.on_event(key(KeyCode::Down));
+        let expected_src = dir.path().join("hello.txt").display().to_string();
+        assert_eq!(app.on_event(key(KeyCode::Enter)), Action::Copy(expected_src, "alpha:".into()));
+
+        // `:` switches directly into manual download prompt.
+        app.mode = InputMode::CopyPicker(Box::new(copy::Picker::new("alpha", dir.path().to_path_buf())));
+        app.on_event(key(KeyCode::Char(':')));
+        typing(&mut app, "remote.log");
+        assert_eq!(app.on_event(key(KeyCode::Enter)), Action::Copy("alpha:remote.log".into(), ".".into()));
+    }
+
+    #[test]
+    fn snippets_panel_adds_and_runs_on_all() {
+        let mut app = sample();
+        // Snippets panel: add one and run on all shown hosts.
+        app.mode = InputMode::Snippets(Box::new(snippets::Panel::new("alpha", 3, vec![])));
+        app.on_event(key(KeyCode::Char('a')));
+        typing(&mut app, "Check disk");
+        app.on_event(key(KeyCode::Tab));
+        typing(&mut app, "df -h");
+        app.on_event(key(KeyCode::Enter));
+        let Action::SaveSnippets(list, Some((cmd, dests))) = app.on_event(key(KeyCode::Char('x'))) else {
+            panic!("expected SaveSnippets + RunAll");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(cmd, "df -h");
+        assert_eq!(dests, vec!["alpha", "beta", "gamma"]);
     }
 }

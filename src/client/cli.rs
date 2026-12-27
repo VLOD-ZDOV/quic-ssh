@@ -64,6 +64,8 @@ pub struct SshArgs {
     /// `--save NAME`: also keep this connection in `qsh ui` (`--force`: over one of that name).
     pub save: Option<String>,
     pub save_force: bool,
+    /// `--record FILE`: record session output in asciinema v2 `.cast` format.
+    pub record: Option<PathBuf>,
     /// Options in a form the real `ssh` understands (for `--full` handover).
     pub passthrough: Vec<String>,
     /// Accepted for compatibility but without effect (reported with -v).
@@ -322,6 +324,7 @@ impl SshArgs {
             "login" => return self.apply_value('l', val(value)?),
             "save" => self.save = Some(val(value)?),
             "force" => self.save_force = true,
+            "record" => self.record = Some(PathBuf::from(val(value)?)),
             other => return Err(format!("unknown option --{other}")),
         }
         Ok(())

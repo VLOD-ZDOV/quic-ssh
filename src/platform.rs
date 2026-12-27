@@ -141,6 +141,24 @@ pub fn listen_tcp_dual(addr: std::net::SocketAddr) -> std::io::Result<tokio::net
     tokio::net::TcpListener::from_std(listen_tcp_v6only(addr, false)?)
 }
 
+/// Listens on UDP `addr` with IPv6 sockets set to IPv6-only so `[::]`
+/// next to `0.0.0.0` on the same port does not clash.
+pub fn listen_udp(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(listen_udp_std(addr)?)
+}
+
+/// [`listen_udp`] without tokio (for a helper that hands the socket over).
+pub fn listen_udp_std(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
 fn listen_tcp_v6only(addr: std::net::SocketAddr, v6only: bool) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Socket, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
@@ -209,18 +227,26 @@ pub fn link_target(path: &Path) -> std::path::PathBuf {
 /// A symlink is followed (dotfile managers): the file it points to is
 /// replaced.
 pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    use std::io::Write;
     let file = link_target(path);
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    let tmp = file.with_file_name(format!(".{name}.{}.{}.{nanos}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
-    // The file keeps its permissions (a private one stays private).
-    let keep = |()| match std::fs::metadata(&file) {
-        Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
-        Err(_) => Ok(()),
+    let existing_perms = std::fs::metadata(&file).ok().map(|m| m.permissions());
+    let tmp = file.with_file_name(format!(".{name}.{}.{:016x}.tmp", std::process::id(), rand::random::<u64>()));
+    let write_tmp = || -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Create privately first so sensitive files (0600) are never world-readable
+        // during write, and O_EXCL prevents following a pre-created symlink.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(contents)?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms)?;
+        }
+        Ok(())
     };
-    let written = std::fs::write(&tmp, contents).and_then(keep).and_then(|()| std::fs::rename(&tmp, &file));
+    let written = write_tmp().and_then(|()| std::fs::rename(&tmp, &file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -341,6 +367,19 @@ mod tests {
         super::replace_file(&file, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // A newly created file defaults to private mode (0600).
+        let fresh = dir.path().join("fresh");
+        super::replace_file(&fresh, b"secret").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn listen_udp_v4_and_v6_do_not_clash() {
+        let v4 = super::listen_udp((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if let Ok(v6) = super::listen_udp((std::net::Ipv6Addr::LOCALHOST, port).into()) {
+            assert_eq!(v6.local_addr().unwrap().port(), port);
+        }
     }
 
     #[tokio::test]

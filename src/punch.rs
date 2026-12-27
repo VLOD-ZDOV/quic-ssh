@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 use tokio::time::{timeout, Instant};
 
 /// Marks our datagrams, so that a stray packet cannot reach qshd.
-const MAGIC: [u8; 4] = *b"QSH2";
+const MAGIC: [u8; 4] = *b"QSH3";
 /// Bytes of a random secret (`--id`), and of the key derived from it.
 const KEY_LEN: usize = 16;
 const COUNTER_LEN: usize = 8;
@@ -86,8 +86,18 @@ fn say(line: impl std::fmt::Display) {
     let _ = std::io::stdout().flush();
 }
 
-fn key(secret: &str) -> [u8; KEY_LEN] {
-    let digest = Sha256::digest([b"qsh-punch-v2\0".as_slice(), secret.as_bytes()].concat());
+#[derive(Clone, Copy)]
+enum Direction {
+    ServeToDial,
+    DialToServe,
+}
+
+fn key(secret: &str, dir: Direction) -> [u8; KEY_LEN] {
+    let label: &[u8] = match dir {
+        Direction::ServeToDial => b"qsh-punch-v3-s2d\0",
+        Direction::DialToServe => b"qsh-punch-v3-d2s\0",
+    };
+    let digest = Sha256::digest([label, secret.as_bytes()].concat());
     let mut k = [0u8; KEY_LEN];
     k.copy_from_slice(&digest[..KEY_LEN]);
     k
@@ -154,7 +164,8 @@ fn unframe<'a>(key: &[u8; KEY_LEN], buf: &'a [u8]) -> Option<(u64, &'a [u8])> {
 /// packets between the punched socket and the local qshd.
 pub async fn serve(o: ServeOptions) -> Result<()> {
     let sock = UdpSocket::bind(o.bind).await.with_context(|| format!("cannot bind {}", o.bind))?;
-    let key = key(&o.secret);
+    let send_key = key(&o.secret, Direction::ServeToDial);
+    let recv_key = key(&o.secret, Direction::DialToServe);
     let target = UdpSocket::bind(loopback(o.target)).await?;
     target.connect(o.target).await.with_context(|| format!("cannot reach {}", o.target))?;
     say(format!("qsh punch: punched socket on {}", sock.local_addr()?));
@@ -173,14 +184,15 @@ pub async fn serve(o: ServeOptions) -> Result<()> {
         bail!("{peer} is not of this socket's address family ({}); give the peer on the command line", sock.local_addr()?);
     }
     say(format!("qsh punch: punching {peer}, forwarding to {}", o.target));
-    relay(sock, &key, peer, Role::Serve { target }).await
+    relay(sock, send_key, recv_key, peer, Role::Serve { target }).await
 }
 
 /// A `dial` side: punches the hole, and listens on loopback for the local
 /// `qsh` to connect to.
 pub async fn dial(o: DialOptions) -> Result<()> {
     let sock = UdpSocket::bind(o.bind).await.with_context(|| format!("cannot bind {}", o.bind))?;
-    let key = key(&o.secret);
+    let send_key = key(&o.secret, Direction::DialToServe);
+    let recv_key = key(&o.secret, Direction::ServeToDial);
     let listen = UdpSocket::bind(o.listen).await.with_context(|| format!("cannot bind {}", o.listen))?;
     let addr = listen.local_addr()?;
     say(format!("qsh punch: punched socket on {}", sock.local_addr()?));
@@ -196,7 +208,7 @@ pub async fn dial(o: DialOptions) -> Result<()> {
             say(format!("qsh punch: in another terminal, connect with `qsh -p {port} 127.0.0.1` (a new port means an unknown host key: --accept-new-host once)"));
         }
     }
-    relay(sock, &key, o.peer, Role::Dial { listen }).await
+    relay(sock, send_key, recv_key, o.peer, Role::Dial { listen }).await
 }
 
 enum Role {
@@ -208,7 +220,9 @@ enum Role {
 /// local `qsh` that last sent us something.
 struct Hole {
     sock: UdpSocket,
-    key: [u8; KEY_LEN],
+    /// Separate send/recv keys prevent reflecting a side's own packets back to hijack `peer`.
+    send_key: [u8; KEY_LEN],
+    recv_key: [u8; KEY_LEN],
     peer: Mutex<SocketAddr>,
     local: Mutex<Option<SocketAddr>>,
     /// Ours for the next packet: starts at the clock, so a restarted side
@@ -220,15 +234,16 @@ struct Hole {
 
 impl Hole {
     fn frame(&self, payload: &[u8]) -> Vec<u8> {
-        frame(&self.key, self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload)
+        frame(&self.send_key, self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload)
     }
 }
 
-async fn relay(sock: UdpSocket, key: &[u8; KEY_LEN], peer: SocketAddr, role: Role) -> Result<()> {
+async fn relay(sock: UdpSocket, send_key: [u8; KEY_LEN], recv_key: [u8; KEY_LEN], peer: SocketAddr, role: Role) -> Result<()> {
     let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let hole = Arc::new(Hole {
         sock,
-        key: *key,
+        send_key,
+        recv_key,
         peer: Mutex::new(peer),
         local: Mutex::new(None),
         sent: std::sync::atomic::AtomicU64::new(start),
@@ -265,7 +280,7 @@ async fn punch_to_local(hole: &Hole, local: &UdpSocket, connected: bool) -> Resu
     let mut announced = false;
     loop {
         let (n, from) = recv(&hole.sock, &mut buf).await?;
-        let Some((counter, payload)) = unframe(&hole.key, &buf[..n]) else {
+        let Some((counter, payload)) = unframe(&hole.recv_key, &buf[..n]) else {
             tracing::debug!("{from}: not ours, dropped");
             continue;
         };
@@ -489,22 +504,24 @@ mod tests {
 
     #[test]
     fn frames_round_trip() {
-        let k = key("secret");
-        let p = frame(&k, 7, b"hello");
-        assert_eq!(unframe(&k, &p), Some((7, &b"hello"[..])));
-        assert_eq!(unframe(&key("other"), &p), None);
-        assert_eq!(unframe(&k, &p[..HEADER - 1]), None);
-        assert_eq!(unframe(&k, b"not a qsh punch packet"), None);
-        assert_eq!(unframe(&k, &frame(&k, 8, &[])), Some((8, &b""[..])));
+        let s2d = key("secret", Direction::ServeToDial);
+        let d2s = key("secret", Direction::DialToServe);
+        let p = frame(&s2d, 7, b"hello");
+        assert_eq!(unframe(&s2d, &p), Some((7, &b"hello"[..])));
+        assert_eq!(unframe(&d2s, &p), None, "reflected packet must not verify under the opposite direction key");
+        assert_eq!(unframe(&key("other", Direction::ServeToDial), &p), None);
+        assert_eq!(unframe(&s2d, &p[..HEADER - 1]), None);
+        assert_eq!(unframe(&s2d, b"not a qsh punch packet"), None);
+        assert_eq!(unframe(&s2d, &frame(&s2d, 8, &[])), Some((8, &b""[..])));
         // The key does not travel: no packet holds it.
-        assert!(!p.windows(KEY_LEN).any(|w| w == k));
+        assert!(!p.windows(KEY_LEN).any(|w| w == s2d));
         // A changed byte (payload or counter) is not ours.
         let mut bad = p.clone();
         *bad.last_mut().unwrap() ^= 1;
-        assert_eq!(unframe(&k, &bad), None);
+        assert_eq!(unframe(&s2d, &bad), None);
         bad = p.clone();
         bad[MAGIC.len()] ^= 1;
-        assert_eq!(unframe(&k, &bad), None);
+        assert_eq!(unframe(&s2d, &bad), None);
     }
 
     /// A binding success response with a XOR-MAPPED-ADDRESS, as a server sends.

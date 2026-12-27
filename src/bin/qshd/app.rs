@@ -68,6 +68,9 @@ enum Cmd {
         #[arg(long, conflicts_with = "force")]
         disable: bool,
     },
+    /// Interactive config editor for qshd (including per-user [[match]] rules and live security warnings)
+    #[cfg(feature = "ui")]
+    Ui,
     #[command(hide = true)]
     InternalRecv { path: String, name: String, size: u64, mode: String },
     #[command(hide = true)]
@@ -87,6 +90,8 @@ enum Cmd {
     #[command(hide = true)]
     InternalConnectFd { host: String, port: u16 },
     #[command(hide = true)]
+    InternalConnectUdpFd { host: String, port: u16 },
+    #[command(hide = true)]
     InternalConnectUnixFd { path: String },
     #[command(hide = true)]
     InternalTunFd { kind: String, unit: String },
@@ -94,6 +99,8 @@ enum Cmd {
     InternalListenUnix { path: String, mask: String, unlink: String },
     #[command(hide = true)]
     InternalListenTcpFd { addr: String },
+    #[command(hide = true)]
+    InternalListenUdpFd { addr: String },
     #[command(hide = true)]
     InternalUntar { path: String, name: String },
     #[command(hide = true)]
@@ -323,10 +330,12 @@ pub fn main() {
             Cmd::InternalConnect { .. }
             | Cmd::InternalConnectUnix { .. }
             | Cmd::InternalConnectFd { .. }
+            | Cmd::InternalConnectUdpFd { .. }
             | Cmd::InternalConnectUnixFd { .. }
             | Cmd::InternalTunFd { .. }
             | Cmd::InternalListenUnix { .. }
-            | Cmd::InternalListenTcpFd { .. },
+            | Cmd::InternalListenTcpFd { .. }
+            | Cmd::InternalListenUdpFd { .. },
         ) => Err(anyhow::anyhow!("not available on Windows")),
         #[cfg(unix)]
         Some(Cmd::InternalConnect { host, port }) => helpers::connect(&host, port),
@@ -335,6 +344,8 @@ pub fn main() {
         #[cfg(unix)]
         Some(Cmd::InternalConnectFd { host, port }) => helpers::connect_fd(&host, port),
         #[cfg(unix)]
+        Some(Cmd::InternalConnectUdpFd { host, port }) => helpers::connect_udp_fd(&host, port),
+        #[cfg(unix)]
         Some(Cmd::InternalConnectUnixFd { path }) => helpers::connect_unix_fd(&path),
         #[cfg(unix)]
         Some(Cmd::InternalTunFd { kind, unit }) => helpers::tun_fd(&kind, &unit),
@@ -342,10 +353,14 @@ pub fn main() {
         Some(Cmd::InternalListenUnix { path, mask, unlink }) => helpers::listen_unix(&path, &mask, &unlink),
         #[cfg(unix)]
         Some(Cmd::InternalListenTcpFd { addr }) => helpers::listen_tcp_fd(&addr),
+        #[cfg(unix)]
+        Some(Cmd::InternalListenUdpFd { addr }) => helpers::listen_udp_fd(&addr),
         Some(Cmd::Init) => init(cli.config),
         Some(Cmd::Pair { qr, host }) => pair(cli.config, qr, host),
         Some(Cmd::Totp { force, disable }) => totp(force, disable),
         Some(Cmd::Keys { remove }) => keys(remove),
+        #[cfg(feature = "ui")]
+        Some(Cmd::Ui) => ui(cli.config),
         Some(Cmd::Serve { listen }) => serve(cli.config, listen),
         None => serve(cli.config, None),
     };
@@ -627,4 +642,11 @@ fn serve(config: Option<PathBuf>, listen: Option<std::net::SocketAddr>) -> Resul
         );
         server::serve(listener, cfg, &host, Some(reload)).await
     })
+}
+
+#[cfg(feature = "ui")]
+fn ui(config: Option<PathBuf>) -> Result<()> {
+    let path = config_path(config)?;
+    let cfg = ServerConfig::load_optional(&path)?.unwrap_or_default();
+    server::tui::run(cfg, &path)
 }

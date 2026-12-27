@@ -830,6 +830,12 @@ impl Parser<'_> {
         let port = self.cli_port.or(self.out.port).unwrap_or(if self.ours { crate::DEFAULT_PORT } else { 22 });
         let local = crate::platform::local_user().unwrap_or_default();
         let user = self.match_user();
+        let key_alias = self.out.host_key_alias.as_deref().unwrap_or(&self.original);
+        // Validate substituted values before invoking /bin/sh (e.g. -o HostName/User/HostKeyAlias).
+        if !super::valid_host(host) || !super::valid_host(&self.original) || !super::valid_host(key_alias) || !crate::proto::valid_user_name(&user) {
+            self.out.bad_option.get_or_insert_with(|| "unsafe host or user name for Match exec".into());
+            return false;
+        }
         let home = dirs::home_dir().unwrap_or_default();
         let mut line = String::new();
         let mut chars = command.chars();
@@ -844,7 +850,7 @@ impl Parser<'_> {
                 Some('d') => line.push_str(&home.to_string_lossy()),
                 Some('h') => line.push_str(host),
                 Some('i') => line.push_str(&crate::platform::uid().to_string()),
-                Some('k') => line.push_str(self.out.host_key_alias.as_deref().unwrap_or(&self.original)),
+                Some('k') => line.push_str(key_alias),
                 Some('L') => line.push_str(crate::platform::hostname().split('.').next().unwrap_or("")),
                 Some('l') => line.push_str(&crate::platform::hostname()),
                 Some('n') => line.push_str(&self.original),
@@ -931,7 +937,11 @@ fn read_config_file(path: &Path, required: bool) -> Result<String, String> {
     use std::io::Read;
     #[cfg(unix)]
     if path == Path::new("/dev/null") { return Ok(String::new()); }
-    let mut f = match std::fs::File::open(path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let mut f = match opts.open(path) {
         Ok(f) => f,
         Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
@@ -2024,5 +2034,27 @@ mod match_tests {
         let c = cfg(&format!("Match host nope exec \"touch {}\"\n  User x\n", marker.display()), "h");
         assert_eq!(c.user, None);
         assert!(!marker.exists(), "Match exec ran for a line that cannot apply");
+    }
+
+    /// Unsafe HostName, User or HostKeyAlias (e.g. via -o) must not be
+    /// substituted into `Match exec` before /bin/sh runs.
+    #[cfg(unix)]
+    #[test]
+    fn exec_refuses_unsafe_tokens() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("pwn");
+        let dir = crate::keys::qsh_dir(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        write_config(dir.join("config"), "Match exec \"echo %h %r %k\"\n  User x\n").unwrap();
+        for opt in [
+            format!("HostName $(touch {})", marker.display()),
+            format!("User $(touch {})", marker.display()),
+            format!("HostKeyAlias $(touch {})", marker.display()),
+        ] {
+            let src = Sources { overrides: vec![opt], ..Default::default() };
+            let c = lookup(home.path(), "box", &src);
+            assert!(c.bad_option.is_some());
+            assert!(!marker.exists(), "Match exec ran shell injection");
+        }
     }
 }

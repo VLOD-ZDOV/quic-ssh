@@ -37,6 +37,21 @@ pub fn connect_fd(host: &str, port: u16) -> Result<()> {
     hand_over(connect_tcp(host, port)?)
 }
 
+/// Connects a UDP socket to `host:port` as the user and hands it to qshd
+/// (`-L udp:` in system mode) so uid-based firewall/LSM rules apply.
+pub fn connect_udp_fd(host: &str, port: u16) -> Result<()> {
+    use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+    let addr = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .next()
+        .with_context(|| format!("no address for {host}:{port}"))?;
+    let bind: SocketAddr = if addr.is_ipv4() { ([0u8; 4], 0).into() } else { ([0u16; 8], 0).into() };
+    let sock = UdpSocket::bind(bind).with_context(|| format!("bind udp for {host}:{port}"))?;
+    sock.connect(addr).with_context(|| format!("connect udp {host}:{port}"))?;
+    hand_over(sock)
+}
+
 /// Like [`connect_fd`], to the Unix socket `path`.
 pub fn connect_unix_fd(path: &str) -> Result<()> {
     hand_over(std::os::unix::net::UnixStream::connect(path).with_context(|| format!("connect {path}"))?)
@@ -128,6 +143,13 @@ pub fn connect_unix(path: &str) -> Result<()> {
 pub fn listen_tcp_fd(addr: &str) -> Result<()> {
     let addr: std::net::SocketAddr = addr.parse().context("bad address")?;
     hand_over(crate::platform::listen_tcp_std(addr)?)
+}
+
+/// Listens on UDP `addr` as the user (`-R udp:` in system mode) and hands the
+/// socket to qshd so kernel port/LSM/firewall rules apply to the user, not root.
+pub fn listen_udp_fd(addr: &str) -> Result<()> {
+    let addr: std::net::SocketAddr = addr.parse().context("bad address")?;
+    hand_over(crate::platform::listen_udp_std(addr)?)
 }
 
 /// Listens on the Unix socket `path` as the user (`-R` from a socket) and

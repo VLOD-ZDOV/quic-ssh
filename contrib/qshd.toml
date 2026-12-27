@@ -4,9 +4,9 @@
 # line shows the default, or, where the default is "not set" (a path, a
 # list, a command), an example. A qshd built with the `hardened` feature
 # starts from stricter values for some (`qshd -T` shows the ones in
-# effect). Check with `qshd -t`, apply with `systemctl reload qshd` (or a
-# restart). `qshd -T` prints the settings in effect. Yes/no settings take
-# true/false, yes/no, on/off or 1/0.
+# effect). Check with `qshd -t`, edit interactively with `qshd ui`, apply with
+# `systemctl reload qshd` (or a restart). `qshd -T` prints the settings in
+# effect. Yes/no settings take true/false, yes/no, on/off or 1/0.
 
 
 # ---------------------------------------------------------------- Listening
@@ -17,9 +17,10 @@
 # false: UDP only, e.g. on port 22 next to sshd.
 # tcp = true
 
-# Native HTTPS via Caddy or Nginx, see docs/caddy.ru.md. This replaces both direct
-# listeners with one local HTTP/2 backend. Set listen to "127.0.0.1:4422",
-# keep tcp enabled, then uncomment the next setting and restart qshd.
+# Native HTTPS via Caddy, Nginx or Cloudflare, see docs/https.md (or press H in
+# `qshd ui`). This replaces both direct listeners with one local HTTP/2 backend.
+# Set listen to "127.0.0.1:4422", keep tcp enabled, then uncomment the next
+# setting and restart qshd.
 #   http_path = "/qshdpath"
 
 # Default: host_ed25519 in /etc/qsh (root) or ~/.config/qsh, even with -c elsewhere.

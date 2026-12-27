@@ -15,24 +15,26 @@ die() { printf 'qsh install: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
 Usage: install.sh [--client | --server | --update] [--service | --no-service] [--share | --no-share]
-                  [--port N] [--totp off|optional|required] [--defaults]
-  --client      install qsh only
-  --update      update what is installed in QSH_BIN_DIR (what qsh update runs)
-  --server      install qsh and qshd
-  --service     run qshd as a service that starts at boot
-  --no-service  do not set up a service
-  --share       one connection per host for 10 minutes (ControlMaster): later
-                qsh runs to it skip the login and its one-time code
-  --no-share    leave the client config as it is
-  --port N      qshd listens on port N (UDP and TCP; default 4422)
-  --totp MODE   one-time codes: off, optional (for who sets them up, the
-                default) or required
-  --defaults    ask nothing more: what is not given keeps its default
+                  [--port N] [--totp off|optional|required] [--open-firewall | --no-firewall] [--defaults]
+  --client         install qsh only
+  --update         update what is installed in QSH_BIN_DIR (what qsh update runs)
+  --server         install qsh and qshd
+  --service        run qshd as a service that starts at boot
+  --no-service     do not set up a service
+  --share          one connection per host for 10 minutes (ControlMaster): later
+                   qsh runs to it skip the login and its one-time code
+  --no-share       leave the client config as it is
+  --port N         qshd listens on port N (UDP and TCP; default 4422)
+  --totp MODE      one-time codes: off, optional (for who sets them up, the
+                   default) or required
+  --open-firewall  open the qshd port (UDP and TCP) in ufw or firewalld if active
+  --no-firewall    do not touch firewall rules
+  --defaults       ask nothing more: what is not given keeps its default
 Without options it asks. QSH_VERSION picks a release, QSH_BIN_DIR the directory.
 EOF
 }
 
-what='' service='' share='' port='' totp='' defaults=no
+what='' service='' share='' port='' totp='' firewall='' defaults=no
 next=''
 for a in "$@"; do
     case $next in
@@ -52,6 +54,8 @@ for a in "$@"; do
         --no-service) service=no ;;
         --share) share=yes ;;
         --no-share) share=no ;;
+        --open-firewall) firewall=yes ;;
+        --no-firewall) firewall=no ;;
         -h | --help) usage; exit 0 ;;
         *) die "unknown option: $a" ;;
     esac
@@ -403,6 +407,69 @@ configure_qshd() {
     if [ "$sys" = yes ]; then as_root tee "$cfg" <"$tmp/config" >/dev/null; else cat "$tmp/config" >"$cfg"; fi
 }
 
+is_private_ipv4() {
+    case $1 in
+        10.* | 127.* | 192.168.* | 169.254.* | 0.*) return 0 ;;
+        172.1[6-9].* | 172.2[0-9].* | 172.3[0-1].*) return 0 ;;
+        100.6[4-9].* | 100.[7-9][0-9].* | 100.1[0-1][0-9].* | 100.12[0-7].*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+behind_nat() {
+    ips=''
+    if command -v ip >/dev/null 2>&1; then
+        ips=$(ip -4 -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }')
+    elif command -v ifconfig >/dev/null 2>&1; then
+        ips=$(ifconfig 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" { sub(/^addr:/, "", $2); print $2 }')
+    fi
+    [ -n "$ips" ] || return 1
+    for ip in $ips; do
+        is_private_ipv4 "$ip" || return 1
+    done
+    return 0
+}
+
+detect_firewall() {
+    [ "$sys" = yes ] || return 0
+    if command -v ufw >/dev/null 2>&1 && $root ufw status 2>/dev/null | grep -qi 'Status: active'; then
+        printf '%s\n' ufw
+    elif command -v firewall-cmd >/dev/null 2>&1 && $root firewall-cmd --state >/dev/null 2>&1; then
+        printf '%s\n' firewalld
+    fi
+}
+
+fw_opened=no
+maybe_open_firewall() {
+    [ "$firewall" = no ] && return 0
+    fw=$(detect_firewall)
+    [ -n "$fw" ] || return 0
+    fw_port=${port:-4422}
+    if [ -z "$firewall" ]; then
+        if [ "$defaults" = no ] && has_tty; then
+            ask "Open port $fw_port (UDP and TCP) in $fw? [Y/n]: "
+            case $REPLY in
+                "" | [Yy]*) firewall=yes ;;
+                *) firewall=no; return 0 ;;
+            esac
+        else
+            return 0
+        fi
+    fi
+    case $fw in
+        ufw)
+            as_root ufw allow "$fw_port/udp" >/dev/null
+            as_root ufw allow "$fw_port/tcp" >/dev/null
+            say "Opened port $fw_port (UDP and TCP) in ufw"
+            fw_opened=yes ;;
+        firewalld)
+            as_root firewall-cmd --permanent --add-port="$fw_port/udp" --add-port="$fw_port/tcp" >/dev/null
+            as_root firewall-cmd --reload >/dev/null
+            say "Opened port $fw_port (UDP and TCP) in firewalld"
+            fw_opened=yes ;;
+    esac
+}
+
 if [ "$what" = server ]; then
     [ "$update" = yes ] || configure_qshd
     if [ "$service" = yes ]; then
@@ -410,6 +477,7 @@ if [ "$what" = server ]; then
     else
         restart_running
     fi
+    [ "$update" = yes ] || maybe_open_firewall
 fi
 
 # Connection sharing for the client (`--share`), unless its config already has a say.
@@ -456,8 +524,18 @@ case :$PATH: in
 esac
 say ""
 if [ "$what" = server ]; then
-    say "Open port ${port:-4422} for UDP and TCP in the firewall. To add a client, run 'qshd pair' on this"
-    say "machine as the user who will log in, then the 'qsh pair' command it prints on the client."
+    p=${port:-4422}
+    if [ "$fw_opened" = yes ]; then
+        say "Port $p (UDP and TCP) is open in the local firewall."
+    else
+        say "Open port $p for UDP and TCP in the firewall."
+    fi
+    if behind_nat; then
+        say "This machine has only private IPv4 addresses (behind NAT): forward port $p (UDP and TCP) on your router (or in your cloud firewall) to this machine."
+    elif [ "$fw_opened" = yes ]; then
+        say "If your hosting provider has an external firewall / security group, allow $p/UDP and $p/TCP there too."
+    fi
+    say "To add a client, run 'qshd pair' on this machine as the user who will log in, then the 'qsh pair' command it prints on the client."
 else
     say "Next: run 'qshd pair' on the server, then 'qsh pair user@server' here and type the code."
     say "With ssh access to the server already: 'qsh copy-id user@server' instead."

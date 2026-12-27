@@ -319,6 +319,55 @@ pub struct SessionOptions {
     pub quit: Arc<tokio::sync::Notify>,
     /// The connection's forwards, for `~C` and `~#`.
     pub forwarder: Option<Arc<super::forward::Forwarder>>,
+    /// `--record FILE`: record session output in asciinema v2 `.cast` format.
+    pub record: Option<std::path::PathBuf>,
+}
+
+/// Records terminal output in asciinema v2 `.cast` format (newline-delimited JSON).
+struct CastRecorder {
+    file: std::io::BufWriter<std::fs::File>,
+    started: std::time::Instant,
+}
+
+impl CastRecorder {
+    fn create(path: &std::path::Path, cols: u16, rows: u16) -> Result<Self> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let mut file = std::io::BufWriter::new(file);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        writeln!(file, r#"{{"version":2,"width":{cols},"height":{rows},"timestamp":{ts}}}"#)?;
+        file.flush()?;
+        Ok(Self { file, started: std::time::Instant::now() })
+    }
+
+    fn output(&mut self, data: &[u8]) {
+        use std::io::Write;
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let text = String::from_utf8_lossy(data);
+        if let Ok(encoded) = serde_json::to_string(text.as_ref()) {
+            let _ = writeln!(self.file, "[{elapsed:.6}, \"o\", {encoded}]");
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::io::Write;
+        let _ = self.file.flush();
+    }
 }
 
 /// Local handling of escape sequences (`~.`, `~?`, `~~`) typed at the start of a line.
@@ -345,6 +394,8 @@ enum EscapeAction {
     Command(String),
     /// `~#`: list the forwards.
     ListForwards,
+    /// `~i`: show live connection info (transport, post-quantum, traffic, uptime).
+    Info,
     /// `~^Z`: suspend qsh.
     Suspend,
     /// An escape qsh knows but cannot do (`~B`, `~R`...): why.
@@ -422,6 +473,7 @@ impl Escapes {
                         EscapeAction::Echo("\r\nqsh> ".into())
                     }
                     b'#' => EscapeAction::ListForwards,
+                    b'i' => EscapeAction::Info,
                     0x1a => EscapeAction::Suspend,
                     b'B' => EscapeAction::Note("qsh cannot send a BREAK"),
                     b'R' => EscapeAction::Note("keys are renewed automatically (TLS 1.3 key updates)"),
@@ -461,6 +513,7 @@ impl Escapes {
              \x20{c}.   - terminate connection\r\n\
              \x20{c}C   - open a command line (-L, -R, -D to add forwards; -KL, -KR, -KD to cancel)\r\n\
              \x20{c}#   - list forwarded connections\r\n\
+             \x20{c}i   - show connection info (transport, PQ, traffic, uptime)\r\n\
              \x20{c}^Z  - suspend qsh\r\n\
              \x20{c}?   - this message\r\n\
              \x20{c}{c}   - send the escape character by typing it twice\r\n\
@@ -653,6 +706,9 @@ pub async fn hold(mut conn: Arc<Conn>, reconnect: Option<Reconnect>, forwarder: 
                         anyhow::Ok(())
                     };
                     missed = if matches!(tokio::time::timeout(every, asked).await, Ok(Ok(()))) { 0 } else { missed + 1 };
+                    if missed == 1 && conn.migrate() {
+                        tracing::debug!("ping timed out; rebound QUIC socket for connection migration");
+                    }
                     if max != 0 && missed >= max {
                         break;
                     }
@@ -865,6 +921,7 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
     let (typed_tx, mut typed_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let typed_tx = predictor.is_some().then_some(typed_tx);
     let disconnect = std::sync::Arc::new(tokio::sync::Notify::new());
+    let info_req = std::sync::Arc::new(tokio::sync::Notify::new());
     // qsh's own messages (the `~?` help) are written by the main loop, after
     // predictions are taken off the screen.
     let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<String>();
@@ -878,6 +935,7 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
         let _ = stdin_tx.send(ClientMsg::StdinEof).await;
     } else {
         let disconnect = disconnect.clone();
+        let info_req = info_req.clone();
         let reconnecting = reconnecting.clone();
         let forwarder = opts.forwarder.clone();
         #[cfg(unix)]
@@ -948,6 +1006,9 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                                     let list = forwarder.as_ref().map(|f| f.list()).unwrap_or_default();
                                     let text = if list.is_empty() { "No forwarded connections.".to_string() } else { list.join("\r\n") };
                                     let _ = notice_tx.send(format!("\r\n{text}\r\n"));
+                                }
+                                EscapeAction::Info => {
+                                    info_req.notify_one();
                                 }
                                 EscapeAction::Suspend => {
                                     #[cfg(unix)]
@@ -1027,10 +1088,12 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
     }
     fn pinger(conn: Arc<Conn>, heard: Heard, answered: Heard, every: Duration) -> Pinger {
         Pinger(tokio::spawn(async move {
+            let mut migrated = false;
             loop {
                 tokio::time::sleep(every).await;
                 let last = (*heard.lock().unwrap()).max(*answered.lock().unwrap());
                 if last.elapsed() < every {
+                    migrated = false;
                     continue;
                 }
                 let asked = async {
@@ -1041,10 +1104,22 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                 };
                 if let Ok(Ok(())) = tokio::time::timeout(every, asked).await {
                     *answered.lock().unwrap() = std::time::Instant::now();
+                    migrated = false;
+                } else if !migrated && conn.migrate() {
+                    migrated = true;
+                    tracing::debug!("ping timed out; rebound QUIC socket for connection migration");
                 }
             }
         }))
     }
+    let session_started = std::time::Instant::now();
+    let mut recorder = match &opts.record {
+        Some(path) => {
+            let (cols, rows) = pty.as_ref().map(|p| (p.cols, p.rows)).unwrap_or((80, 24));
+            Some(CastRecorder::create(path, cols, rows)?)
+        }
+        None => None,
+    };
     let mut unpacker = None;
     // When the connection was lost lately (see `MOST_RESTARTS`).
     let mut restarts = std::collections::VecDeque::new();
@@ -1140,6 +1215,9 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                         ServerMsg::StdoutPacked(_) => unreachable!("unpacked above"),
                         ServerMsg::Stdout(d) => {
                             received += d.len() as u64;
+                            if let Some(rec) = recorder.as_mut() {
+                                rec.output(&d);
+                            }
                             cursor_keys.lock().unwrap().feed(&d);
                             show(&mut stdout, &mut predictor, &d).await?;
                             shown += d.len() as u64;
@@ -1186,6 +1264,34 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                 }
                 break code;
             }
+            () = info_req.notified() => {
+                clear(&mut predictor).await;
+                let kx = if conn.post_quantum() { "X25519MLKEM768 (PQ)" } else { "X25519" };
+                let fwds = opts.forwarder.as_ref().map(|f| f.list().len()).unwrap_or(0);
+                let up = session_started.elapsed().as_secs();
+                let ratio = if received > 0 && on_the_wire < received {
+                    format!(" ({:.0}% of raw)", on_the_wire as f64 * 100.0 / received as f64)
+                } else {
+                    String::new()
+                };
+                let rec = opts.record.as_ref().map(|p| format!("\r\n  recording: {}", p.display())).unwrap_or_default();
+                let info = format!(
+                    "\r\n[qsh connection info]\r\n  remote:    {} ({})\r\n  key exch:  {}\r\n  uptime:    {}s · forwards: {}\r\n  traffic:   {} B received, {} B wire{}\
+                     {}\r\n",
+                    conn.remote_addr(),
+                    conn.transport_name(),
+                    kx,
+                    up,
+                    fwds,
+                    received,
+                    on_the_wire,
+                    ratio,
+                    rec
+                );
+                stderr.write_all(info.as_bytes()).await?;
+                stderr.flush().await?;
+                false
+            }
             () = disconnect.notified() => {
                 if token.is_some() {
                     hang_up(&tx, &mut incoming).await;
@@ -1223,7 +1329,12 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
             break 255;
         };
         // The connection is gone: reconnect and pick the session up where we were.
-        let _ = stderr.write_all(b"\r\n[qsh: connection lost, reconnecting... press Ctrl+C, Ctrl+D or ~. to cancel]\r\n").await;
+        if raw.is_some() {
+            let _ = stderr.write_all(b"\r\x1b[2K[qsh: connection lost, reconnecting... Ctrl+C / Ctrl+D / ~. to cancel]").await;
+        } else {
+            let _ = stderr.write_all(b"\r\n[qsh: connection lost, reconnecting... press Ctrl+C, Ctrl+D or ~. to cancel]\r\n").await;
+        }
+        let _ = stderr.flush().await;
         reconnecting.store(true, std::sync::atomic::Ordering::SeqCst);
         let old = conn.clone();
         tokio::spawn(async move { old.close().await });
@@ -1257,7 +1368,9 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
                             break None;
                         }
                         if let Some(text) = waiting.note(&e, delay) {
-                            let _ = stderr.write_all(format!("{text}\r\n").as_bytes()).await;
+                            let line = if raw.is_some() { format!("\r\x1b[2K{text}") } else { format!("{text}\r\n") };
+                            let _ = stderr.write_all(line.as_bytes()).await;
+                            let _ = stderr.flush().await;
                         }
                         tokio::select! {
                             () = tokio::time::sleep(delay) => {}
@@ -1302,7 +1415,12 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
         if compress {
             let _ = tx.send(ClientMsg::Compress).await;
         }
-        let _ = stderr.write_all(b"[qsh: reconnected]\r\n").await;
+        if raw.is_some() {
+            let _ = stderr.write_all(b"\r\x1b[2K").await;
+            let _ = stderr.flush().await;
+        } else {
+            let _ = stderr.write_all(b"[qsh: reconnected]\r\n").await;
+        }
         // Forwards added on the way were the old connection's.
         if let Some(f) = &opts.forwarder {
             let gone = f.reconnected(conn.clone());
@@ -1313,6 +1431,9 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
         }
         redraw(&tx).await;
     };
+    if let Some(rec) = recorder.as_mut() {
+        rec.flush();
+    }
     tracing::debug!("session over: {received} bytes of terminal output or stdout, {on_the_wire} on the wire");
     if let (Some(claim), false) = (claim.take(), left) {
         claim.forget();
@@ -1330,6 +1451,30 @@ pub async fn run(mut conn: Arc<Conn>, opts: SessionOptions) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_escape_and_cast_recorder() {
+        let mut e = Escapes::new(b'~');
+        let (out, actions) = e.process(b"~i");
+        assert!(out.is_empty());
+        assert_eq!(actions, vec![EscapeAction::Info]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cast = dir.path().join("demo.cast");
+        let mut rec = CastRecorder::create(&cast, 100, 30).unwrap();
+        rec.output(b"hello\r\n");
+        rec.flush();
+        let text = std::fs::read_to_string(&cast).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let head: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(head["version"], 2);
+        assert_eq!(head["width"], 100);
+        assert_eq!(head["height"], 30);
+        let ev: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(ev[1], "o");
+        assert_eq!(ev[2], "hello\r\n");
+    }
 
     #[test]
     fn ctrl_c_and_ctrl_d_cancel_reconnect() {
@@ -1403,5 +1548,44 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         let commands: Vec<_> = a.iter().filter_map(|x| if let EscapeAction::Command(c) = x { Some(c.as_str()) } else { None }).collect();
         assert_eq!(commands, vec!["-D 1080"]);
+        assert_eq!(e.process(b"\r~i").1, vec![EscapeAction::Info]);
+    }
+
+    #[test]
+    fn cast_recorder_creates_private_valid_v2_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.cast");
+        let mut rec = CastRecorder::create(&path, 120, 40).unwrap();
+        rec.output(b"hello \"world\"\r\n");
+        rec.flush();
+        drop(rec);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "recordings must not be world-readable");
+            // Existing permissive file is tightened to 0600, and symlinks are refused.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = CastRecorder::create(&path, 80, 24).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            let link = dir.path().join("link.cast");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(CastRecorder::create(&link, 80, 24).is_err());
+        }
+        // Re-create clean recording for JSON assertions below.
+        let mut rec = CastRecorder::create(&path, 120, 40).unwrap();
+        rec.output(b"hello \"world\"\r\n");
+        rec.flush();
+        drop(rec);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["width"], 120);
+        assert_eq!(header["height"], 40);
+        let frame: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(frame[1], "o");
+        assert_eq!(frame[2], "hello \"world\"\r\n");
     }
 }

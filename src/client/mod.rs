@@ -18,6 +18,7 @@ pub mod predict;
 pub mod restore;
 mod known_hosts;
 pub mod session;
+pub mod snippets;
 mod socks;
 pub mod speed;
 pub mod saved;
@@ -225,11 +226,11 @@ impl std::error::Error for ConfigError {}
 /// would pin a key for another host. On Windows commands run through
 /// `cmd /C`, where `%VAR%` expands and `^` escapes: no `^`, and a `%` only
 /// as the zone of an IPv6 address (`fe80::1%12`).
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     let cmd_safe = !cfg!(windows)
         || !host.contains('^') && host.split_once('%').is_none_or(|(addr, zone)| addr.contains(':') && !zone.is_empty() && zone.chars().all(|c| c.is_ascii_alphanumeric()));
     !host.is_empty()
-        && !host.starts_with('-')
+        && !host.starts_with(['-', '@', '#'])
         && cmd_safe
         && !host.chars().any(|c| c.is_whitespace() || c.is_control() || "'`\"$\\;&<>|(){}*?,!".contains(c))
 }
@@ -398,6 +399,11 @@ impl Target {
         if !valid_host(&host) {
             bail!("invalid HostName {host:?} for {alias}");
         }
+        if let Some(key_alias) = &cfg.host_key_alias {
+            if !valid_host(key_alias) {
+                bail!("invalid HostKeyAlias {key_alias:?} for {alias}");
+            }
+        }
         let user = match cli_user.or(cfg.user.clone()) {
             Some(u) => u,
             None => local_user()?,
@@ -436,7 +442,7 @@ impl Target {
         let https_ca_file = cfg.https_ca_file.as_deref().map(expand).transpose()?;
         let https_mode = match cfg.https_mode.as_deref() {
             Some(m) => transport::https::TunnelMode::parse(m).map_err(|e| ConfigError(e.to_string()))?,
-            None => transport::https::TunnelMode::StreamOne,
+            None => transport::https::TunnelMode::Auto,
         };
         if let Some(ua) = &cfg.https_user_agent {
             transport::https::check_user_agent(ua).map_err(|e| ConfigError(e.to_string()))?;
@@ -1463,7 +1469,7 @@ mod tests {
 
     #[test]
     fn shell_metacharacters_in_host_names() {
-        for bad in ["a$(id)", "a;b", "a`id`", "a|b", "a&b", "a>b", "-oProxyCommand=x", "a b", "a'b", "{a,b}", "evil.example,github.com", "*", "h?st", "!h"] {
+        for bad in ["a$(id)", "a;b", "a`id`", "a|b", "a&b", "a>b", "-oProxyCommand=x", "@revoked", "#comment", "a b", "a'b", "{a,b}", "evil.example,github.com", "*", "h?st", "!h"] {
             assert!(Target::parse_with(bad, None, None, false).is_err(), "{bad}");
         }
         #[cfg(windows)]
@@ -1472,6 +1478,12 @@ mod tests {
         }
         for good in ["host.example.com", "192.0.2.1", "[2001:db8::1]:22", "fe80::1%eth0", "user@host_1"] {
             assert!(Target::parse_with(good, None, None, false).is_ok(), "{good}");
+        }
+        // HostKeyAlias must obey the same validation as host names.
+        let home = tempfile::tempdir().unwrap();
+        for bad in ["evil,github.com", "@cert-authority", "#comment", "a$(id)", "*"] {
+            let src = config::Sources { overrides: vec![format!("HostKeyAlias {bad}")], ..Default::default() };
+            assert!(Target::resolve_with("example.com", None, Some(home.path()), &src).is_err(), "HostKeyAlias {bad}");
         }
     }
 

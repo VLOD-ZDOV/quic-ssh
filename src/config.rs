@@ -1006,7 +1006,7 @@ impl ServerConfig {
     }
 
     /// Limits of 0 would silently refuse every connection or login.
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if let Some(path) = &self.http_path {
             crate::transport::https::check_backend(self.listen, self.tcp, path)?;
         }

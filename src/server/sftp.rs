@@ -411,6 +411,9 @@ impl Server {
         if self.handles.len() >= MAX_HANDLES {
             return status(id, FAILURE, "too many open handles");
         }
+        while self.handles.contains_key(&self.next_handle) {
+            self.next_handle = self.next_handle.wrapping_add(1);
+        }
         let n = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1);
         self.handles.insert(n, h);
@@ -767,6 +770,9 @@ impl Server {
                 .0,
             "expand-path@openssh.com" => {
                 let path = m.string()?;
+                if path.contains('\0') {
+                    return Some(status(id, BAD_MESSAGE, "invalid path"));
+                }
                 let expanded = match expand_tilde(&path) {
                     Some(p) => p,
                     None => return Some(status(id, NO_SUCH_FILE, "no such user")),
@@ -779,6 +785,9 @@ impl Server {
             }
             "home-directory" => {
                 let user = m.string()?;
+                if user.contains('\0') {
+                    return Some(status(id, BAD_MESSAGE, "invalid user name"));
+                }
                 match sys::home_of(&user) {
                     Some(home) => name_reply(id, &home),
                     None => status(id, NO_SUCH_FILE, "no such user"),
@@ -1226,6 +1235,8 @@ mod tests {
         assert_eq!(code(&srv.handle(&packet(STAT, 2, &[&s("a\0b")]))), BAD_MESSAGE);
         assert_eq!(code(&srv.handle(&packet(99, 3, &[]))), OP_UNSUPPORTED);
         assert_eq!(code(&srv.handle(&packet(CLOSE, 4, &[&s("zzzz")]))), FAILURE);
+        assert_eq!(code(&srv.handle(&packet(EXTENDED, 5, &[&s("expand-path@openssh.com"), &s("~/a\0b")]))), BAD_MESSAGE);
+        assert_eq!(code(&srv.handle(&packet(EXTENDED, 6, &[&s("home-directory"), &s("root\0x")]))), BAD_MESSAGE);
     }
 
     #[test]

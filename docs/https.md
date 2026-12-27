@@ -21,8 +21,9 @@ The proxy and qshd must share the same loopback interface. Keep the backend priv
 ## Protocol and limits
 
 - **Modes**: `qshd` supports both modes on the same `http_path`:
-  - `stream-one` (default): one bidirectional `POST <path>` with `Content-Type: application/qsh`. Fastest; requires a proxy that streams full-duplex `POST` (Caddy `h2c://` or Nginx 1.29.4+ `proxy_http_version 2`).
-  - `packet-up` (XHTTP-style, for Cloudflare and buffering proxies): one streaming `GET <path>/<32-hex-id>` for server-to-client data plus sequential `POST <path>/<32-hex-id>/<seq>` chunks (`Content-Type: application/octet-stream`, `X-Padding`) for client-to-server data. For `packet-up`, route the prefix in your proxy (`handle /qshdpath*` in Caddy, `location ^~ /qshdpath` in Nginx).
+  - `auto` (default on the client): tries `stream-one` first, and falls back to `packet-up` automatically if the proxy rejects streaming `POST`.
+  - `stream-one`: one bidirectional `POST <path>` with `Content-Type: application/qsh`. Fastest; requires a proxy that streams full-duplex `POST` (Caddy `h2c://` or Nginx 1.29.4+ `proxy_http_version 2`).
+  - `packet-up` (XHTTP-style, for Cloudflare and buffering proxies): one streaming `GET <path>/<32-hex-id>` for server-to-client data plus pipelined `POST <path>/<32-hex-id>/<seq>` chunks (up to 6 in flight over HTTP/2, `Content-Type: application/octet-stream`, `X-Padding`). For `packet-up`, route the prefix in your proxy (`handle /qshdpath*` in Caddy, `location ^~ /qshdpath` in Nginx).
 - **Rejections**: Any other method, path, or content type returns `404`. Oversized `packet-up` chunks (> 64 KiB) return `413`. If `qshd`'s internal accept queue or `packet-up` session table (128 sessions) is full, it returns `503`.
 - **Backend bounds**: `qshd` accepts up to 64 concurrent proxy TCP connections, up to 64 concurrent HTTP/2 streams per proxy connection, 16 KiB max headers, and closes idle proxy connections after 30 s with no active streams.
 - **Client timeouts**: In `auto` mode, HTTP/3 shares the QUIC probe budget across DNS addresses before falling back to HTTP/2; each HTTP/2 or forced HTTP/3 attempt is bounded by the handshake timeout (10 s).

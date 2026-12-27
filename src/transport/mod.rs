@@ -235,6 +235,15 @@ impl Conn {
         self.hops = hops;
     }
 
+    /// Attempts QUIC connection migration (rebinding to a fresh UDP socket)
+    /// to recover from a local IP / network change without reconnecting.
+    pub fn migrate(&self) -> bool {
+        match &self.inner {
+            Inner::Quic(c) => c.migrate(),
+            _ => false,
+        }
+    }
+
     /// True for a connection through another qsh's master (see [`shared`]).
     pub fn is_shared(&self) -> bool {
         #[cfg(unix)]

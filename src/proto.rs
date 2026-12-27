@@ -536,15 +536,18 @@ fn padded(small: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Collects unpacked output, up to [`MAX_UNPACKED`] per message.
-struct Limited(Vec<u8>);
+/// Collects unpacked output, up to `limit` remaining bytes for the current message.
+struct Limited {
+    buf: Vec<u8>,
+    limit: usize,
+}
 
 impl std::io::Write for Limited {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.0.len() + data.len() > MAX_UNPACKED {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
             return Err(std::io::Error::other("packed output is too large"));
         }
-        self.0.extend_from_slice(data);
+        self.buf.extend_from_slice(data);
         Ok(data.len())
     }
 
@@ -558,7 +561,7 @@ pub struct Unpacker(zstd::stream::write::Decoder<'static, Limited>);
 
 impl Unpacker {
     pub fn new() -> Result<Unpacker> {
-        let mut decoder = zstd::stream::write::Decoder::new(Limited(Vec::new()))?;
+        let mut decoder = zstd::stream::write::Decoder::new(Limited { buf: Vec::new(), limit: MAX_UNPACKED })?;
         decoder.window_log_max(WINDOW_LOG)?;
         Ok(Unpacker(decoder))
     }
@@ -575,15 +578,17 @@ impl Unpacker {
             let len = (head & !CHUNK_AS_IS) as usize;
             let piece = rest.get(..len).context("bad packing")?;
             body = &rest[len..];
+            let left = MAX_UNPACKED.saturating_sub(out.len());
             if head & CHUNK_AS_IS != 0 {
+                if piece.len() > left {
+                    bail!("packed output is too large");
+                }
                 out.extend_from_slice(piece);
             } else {
+                self.0.get_mut().limit = left;
                 self.0.write_all(piece).context("bad packed output")?;
                 self.0.flush().context("bad packed output")?;
-                out.append(&mut self.0.get_mut().0);
-            }
-            if out.len() > MAX_UNPACKED {
-                bail!("packed output is too large");
+                out.append(&mut self.0.get_mut().buf);
             }
         }
         Ok(out)

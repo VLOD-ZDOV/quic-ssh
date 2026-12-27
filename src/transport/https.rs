@@ -65,6 +65,8 @@ const OCTET_MIME: &str = "application/octet-stream";
 const BUFFER: usize = 64 * 1024;
 /// Maximum payload chunk read per write into HTTP/2 or HTTP/3 DATA frames.
 const FRAME: usize = 16 * 1024;
+/// Maximum concurrent in-flight `packet-up` POST uploads over HTTP/2.
+const PACKET_UP_WINDOW: usize = 6;
 /// Client upload chunk size for `packet-up` POST requests.
 const PACKET_UP_CHUNK: usize = 32 * 1024;
 /// Maximum `packet-up` POST body accepted by `qshd` (larger returns `413`).
@@ -88,10 +90,12 @@ const MAX_USER_AGENT: usize = 512;
 /// Wire mode for the HTTPS tunnel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TunnelMode {
-    /// Single bidirectional `POST <path>` (fastest; requires full-duplex proxy).
+    /// Try `stream-one` first and fall back to `packet-up` if the proxy rejects it.
     #[default]
+    Auto,
+    /// Single bidirectional `POST <path>` (fastest; requires full-duplex proxy).
     StreamOne,
-    /// XHTTP-style split `GET <path>/<id>` + sequential `POST <path>/<id>/<seq>`
+    /// XHTTP-style split `GET <path>/<id>` + pipelined `POST <path>/<id>/<seq>`
     /// (works through Cloudflare and proxies that buffer POST bodies).
     PacketUp,
 }
@@ -99,14 +103,16 @@ pub enum TunnelMode {
 impl TunnelMode {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "stream-one" | "stream" | "auto" => Ok(Self::StreamOne),
+            "auto" => Ok(Self::Auto),
+            "stream-one" | "stream" => Ok(Self::StreamOne),
             "packet-up" | "xhttp" => Ok(Self::PacketUp),
-            other => bail!("HTTPSMode must be stream-one or packet-up, got {other:?}"),
+            other => bail!("HTTPSMode must be auto, stream-one, or packet-up, got {other:?}"),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::StreamOne => "stream-one",
             Self::PacketUp => "packet-up",
         }
@@ -784,7 +790,7 @@ async fn http2(
         let _ = conn.await;
     }));
     match opts.mode {
-        TunnelMode::StreamOne => {
+        TunnelMode::Auto | TunnelMode::StreamOne => {
             let (response, send) = client.ready().await?.send_request(request(uri, opts)?, false)?;
             let response = response.await?;
             check_response(&response)?;
@@ -810,18 +816,35 @@ async fn http2(
                 let upload = async {
                     let mut buf = vec![0u8; PACKET_UP_CHUNK];
                     let mut seq: u64 = 0;
+                    struct InflightUploads(std::collections::VecDeque<JoinHandle<Result<()>>>);
+                    impl Drop for InflightUploads {
+                        fn drop(&mut self) {
+                            for h in &self.0 {
+                                h.abort();
+                            }
+                        }
+                    }
+                    let mut inflight = InflightUploads(std::collections::VecDeque::with_capacity(PACKET_UP_WINDOW));
                     loop {
+                        while inflight.0.len() >= PACKET_UP_WINDOW {
+                            let h = inflight.0.pop_front().expect("non-empty");
+                            h.await.context("packet-up task panicked")??;
+                        }
                         let n = reader.read(&mut buf).await?;
-                        let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
-                        let chunk = if n == 0 {
-                            Bytes::new()
-                        } else {
-                            Bytes::copy_from_slice(&buf[..n])
-                        };
-                        h2_post_chunk(&client, &post_uri, &opts, chunk).await?;
                         if n == 0 {
+                            while let Some(h) = inflight.0.pop_front() {
+                                h.await.context("packet-up task panicked")??;
+                            }
+                            let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
+                            h2_post_chunk(&client, &post_uri, &opts, Bytes::new()).await?;
                             return Ok::<_, anyhow::Error>(());
                         }
+                        let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}"))?;
+                        let chunk = Bytes::copy_from_slice(&buf[..n]);
+                        let (c, o) = (client.clone(), opts.clone());
+                        inflight.0.push_back(tokio::spawn(async move {
+                            h2_post_chunk(&c, &post_uri, &o, chunk).await
+                        }));
                         seq = seq.saturating_add(1);
                     }
                 };
@@ -873,7 +896,7 @@ async fn http3(
         let _ = conn.wait_idle().await;
     }));
     match opts.mode {
-        TunnelMode::StreamOne => {
+        TunnelMode::Auto | TunnelMode::StreamOne => {
             let mut stream = client.send_request(request(uri, opts)?).await?;
             let response = stream.recv_response().await?;
             check_response(&response)?;
@@ -1032,61 +1055,77 @@ pub(crate) async fn connect(
         .filter(|a| bind.allows(a))
         .collect();
     ensure!(!addrs.is_empty(), "no suitable addresses for {host}");
-    // Reserve time for HTTP/2 even when a DNS answer has many addresses.
-    let udp_deadline = tokio::time::Instant::now() + super::QUIC_TIMEOUT;
+    let wire_modes: &[TunnelMode] = match opts.mode {
+        TunnelMode::Auto => &[TunnelMode::StreamOne, TunnelMode::PacketUp],
+        TunnelMode::StreamOne => &[TunnelMode::StreamOne],
+        TunnelMode::PacketUp => &[TunnelMode::PacketUp],
+    };
     let mut errors = Vec::new();
-    for (proto, alpn) in [(Mode::Quic, b"h3"), (Mode::Tcp, b"h2")] {
-        if mode != Mode::Auto && mode != proto {
-            continue;
-        }
-        tls.alpn_protocols = vec![alpn.to_vec()];
-        let config = Arc::new(tls.clone());
-        let tcp_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-        for (index, &addr) in addrs.iter().enumerate() {
-            let local = bind.local_for(&addr)?;
-            let (version, result) = if proto == Mode::Quic {
-                let attempt = http3(addr, local, config.clone(), host, &uri, opts);
-                let result = if mode == Mode::Auto {
+    for &wire in wire_modes {
+        let attempt_opts = Options { mode: wire, user_agent: opts.user_agent.clone() };
+        // Reserve time for HTTP/2 even when a DNS answer has many addresses.
+        let udp_deadline = tokio::time::Instant::now() + super::QUIC_TIMEOUT;
+        for (proto, alpn) in [(Mode::Quic, b"h3"), (Mode::Tcp, b"h2")] {
+            if mode != Mode::Auto && mode != proto {
+                continue;
+            }
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            let config = Arc::new(tls.clone());
+            let tcp_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            for (index, &addr) in addrs.iter().enumerate() {
+                let local = bind.local_for(&addr)?;
+                let (version, result) = if proto == Mode::Quic {
+                    let attempt = http3(addr, local, config.clone(), host, &uri, &attempt_opts);
+                    let result = if mode == Mode::Auto {
+                        let remaining =
+                            udp_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let slice = remaining / (addrs.len() - index) as u32;
+                        tokio::time::timeout(
+                            slice.max(Duration::from_millis(500)).min(remaining),
+                            attempt,
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
+                    } else {
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+                            .await
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
+                    };
+                    (if wire == TunnelMode::PacketUp { "HTTP/3 packet-up" } else { "HTTP/3" }, result)
+                } else {
                     let remaining =
-                        udp_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        tcp_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
                     let slice = remaining / (addrs.len() - index) as u32;
-                    tokio::time::timeout(
-                        slice.max(Duration::from_millis(500)).min(remaining),
-                        attempt,
-                    )
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
-                } else {
-                    tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+                    let budget = slice.max(Duration::from_secs(2)).min(remaining);
+                    (
+                        if wire == TunnelMode::PacketUp { "HTTP/2 packet-up" } else { "HTTP/2" },
+                        tokio::time::timeout(
+                            budget,
+                            http2(addr, local, config.clone(), name.clone(), &uri, &attempt_opts),
+                        )
                         .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP timed out")))
-                };
-                ("HTTP/3", result)
-            } else {
-                let remaining =
-                    tcp_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let slice = remaining / (addrs.len() - index) as u32;
-                let budget = slice.max(Duration::from_secs(2)).min(remaining);
-                (
-                    "HTTP/2",
-                    tokio::time::timeout(
-                        budget,
-                        http2(addr, local, config.clone(), name.clone(), &uri, opts),
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP/2 timed out"))),
                     )
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP/2 timed out"))),
-                )
-            };
-            match result {
-                Ok(stream) => return Ok((stream, addr, version)),
-                Err(e) => errors.push(format!("{version} {addr}: {e:#}")),
+                };
+                match result {
+                    Ok(stream) => return Ok((stream, addr, version)),
+                    Err(e) => errors.push(format!("{version} {addr}: {e:#}")),
+                }
             }
+        }
+        // In `auto` mode, do not waste another full timeout on `packet-up` if
+        // every `stream-one` attempt failed at the TCP/TLS layer (never reached HTTP).
+        if wire == TunnelMode::StreamOne
+            && !errors.is_empty()
+            && errors.iter().all(|e| e.contains("Connection refused") || e.contains("certificate"))
+        {
+            break;
         }
     }
     bail!("HTTPS tunnel to {host} failed: {}", errors.join(", "))
@@ -1109,6 +1148,7 @@ mod tests {
 
     #[test]
     fn mode_and_user_agent_validation() {
+        assert_eq!(TunnelMode::parse("auto").unwrap(), TunnelMode::Auto);
         assert_eq!(TunnelMode::parse("stream-one").unwrap(), TunnelMode::StreamOne);
         assert_eq!(TunnelMode::parse("packet-up").unwrap(), TunnelMode::PacketUp);
         assert_eq!(TunnelMode::parse("xhttp").unwrap(), TunnelMode::PacketUp);
@@ -1328,5 +1368,58 @@ mod tests {
         .await
         .unwrap();
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn packet_up_pipelined_chunks_preserve_order_across_window() {
+        let tls =
+            crate::tls::server_config(&crate::keys::Identity::generate(), None, false).unwrap();
+        let backend = Backend::bind("127.0.0.1:0".parse().unwrap(), "/qsh".into(), Arc::new(tls))
+            .await
+            .unwrap();
+        let socket = TcpStream::connect(backend.addr).await.unwrap();
+        let (client, conn) = h2::client::handshake(socket).await.unwrap();
+        let _driver = Driver(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let id = random_session_id();
+        let base_uri: http::Uri = "https://example.test/qsh".parse().unwrap();
+        let opts = Options { mode: TunnelMode::PacketUp, user_agent: None };
+        let get_uri = uri_with_suffix(&base_uri, &format!("/{id}")).unwrap();
+        let (get_resp, _) = client
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(packet_get_request(&get_uri, &opts).unwrap(), true)
+            .unwrap();
+        let get_resp = get_resp.await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+
+        let Incoming::Http(mut srv_io, ..) = backend.incoming.lock().await.recv().await.unwrap() else {
+            panic!("expected Incoming::Http");
+        };
+        let total_chunks = PACKET_UP_WINDOW + 3;
+        let payload: Vec<u8> = (0..(total_chunks * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let reader_task = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(expected.len());
+            srv_io.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, expected);
+        });
+
+        let mut handles = Vec::new();
+        for (seq, part) in payload.chunks(1024).enumerate() {
+            let post_uri = uri_with_suffix(&base_uri, &format!("/{id}/{seq}")).unwrap();
+            let (c, o, b) = (client.clone(), opts.clone(), Bytes::copy_from_slice(part));
+            handles.push(tokio::spawn(async move { h2_post_chunk(&c, &post_uri, &o, b).await }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        let eof_uri = uri_with_suffix(&base_uri, &format!("/{id}/{total_chunks}")).unwrap();
+        h2_post_chunk(&client, &eof_uri, &opts, Bytes::new()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reader_task).await.unwrap().unwrap();
     }
 }

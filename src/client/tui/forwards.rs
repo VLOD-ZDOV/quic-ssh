@@ -239,6 +239,23 @@ impl Panel {
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.list.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Insert => self.draft = Some(Draft { focus: 1, ..Draft::default() }),
+            // Quick presets for beginners (keep `a` for full manual control).
+            KeyCode::Char('1') => {
+                self.draft = Some(Draft { kind: 0, listen: "8080".into(), dest: String::new(), focus: 1, back: 0 });
+            }
+            KeyCode::Char('2') => {
+                let socks_1080 = Fwd { kind: Kind::Socks, spec: "1080".into(), fixed: false };
+                if self.list.iter().any(|f| f.kind == Kind::Socks && f.spec == "1080") {
+                    self.draft = Some(Draft { kind: 2, listen: "1081".into(), dest: String::new(), focus: 1, back: 0 });
+                } else {
+                    self.list.push(socks_1080);
+                    self.selected = self.list.len() - 1;
+                    self.changed = true;
+                }
+            }
+            KeyCode::Char('3') => {
+                self.draft = Some(Draft { kind: 1, listen: "8080".into(), dest: String::new(), focus: 1, back: 0 });
+            }
             KeyCode::Char('d') | KeyCode::Delete => match self.list.get(self.selected) {
                 Some(f) if f.fixed => self.error = Some("this one is in your config file; change it there".into()),
                 Some(_) => {
@@ -295,10 +312,21 @@ impl Panel {
             lines.push(Line::styled(e.clone(), Style::new().fg(Color::Red)));
         }
         lines.push(Line::raw(""));
+        if self.draft.is_none() {
+            lines.push(Line::from(vec![
+                Span::styled("presets: ", Style::new().fg(Color::Yellow)),
+                Span::styled("1", Style::new().fg(Color::Cyan).bold()),
+                Span::styled(" web/app port  ", Style::new().fg(Color::Gray)),
+                Span::styled("2", Style::new().fg(Color::Cyan).bold()),
+                Span::styled(" SOCKS5 (:1080)  ", Style::new().fg(Color::Gray)),
+                Span::styled("3", Style::new().fg(Color::Cyan).bold()),
+                Span::styled(" share local port", Style::new().fg(Color::Gray)),
+            ]));
+        }
         let hint = if self.draft.is_some() {
             "Tab next · ←→ kind · ⏎ add · Esc cancel"
         } else {
-            "a add · d remove · ⏎ connect · t tunnel only (no shell) · Esc close"
+            "a custom · d remove · ⏎ connect · t tunnel only (no shell) · Esc close"
         };
         lines.push(Line::styled(hint, Style::new().fg(Color::DarkGray)));
         if !self.saved {

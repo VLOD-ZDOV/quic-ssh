@@ -227,6 +227,9 @@ fn report_failure(target: &str, e: &anyhow::Error) {
     let show = {
         let mut shown = SHOWN.get_or_init(Default::default).lock().unwrap();
         shown.retain(|_, at| now.duration_since(*at) < QUIET_REPEATS);
+        if shown.len() >= 1024 {
+            shown.clear();
+        }
         // The time it was shown, not of the last repeat: shown again after a minute.
         !shown.contains_key(target) && shown.insert(target.to_string(), now).is_none()
     };
@@ -391,6 +394,20 @@ async fn serve_remote_udp(
         let _ = write_msg(&mut send, &Reply::Err("UDP remote forward requires host:port".into())).await;
         return;
     };
+    let reject = {
+        let flows = udp_flows.lock().unwrap();
+        if flows.len() >= MAX_LOCAL_UDP_FLOWS {
+            Some("too many active UDP flows")
+        } else if flows.contains_key(&flow_id) {
+            Some("duplicate UDP flow id")
+        } else {
+            None
+        }
+    };
+    if let Some(msg) = reject {
+        let _ = write_msg(&mut send, &Reply::Err(msg.into())).await;
+        return;
+    }
     let mut addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(a) => a.collect(),
         Err(e) => {
@@ -423,21 +440,47 @@ async fn serve_remote_udp(
             return;
         }
     };
-    udp_flows.lock().unwrap().insert(flow_id, crate::transport::UdpSink::Connected(sock.clone()));
-    if write_msg(&mut send, &Reply::Ok).await.is_err() {
-        udp_flows.lock().unwrap().remove(&flow_id);
+    let insert_err = {
+        let mut flows = udp_flows.lock().unwrap();
+        if flows.len() >= MAX_LOCAL_UDP_FLOWS {
+            Some("too many active UDP flows")
+        } else if let std::collections::hash_map::Entry::Vacant(e) = flows.entry(flow_id) {
+            e.insert(crate::transport::UdpSink::Connected(sock.clone()));
+            None
+        } else {
+            Some("duplicate UDP flow id")
+        }
+    };
+    if let Some(msg) = insert_err {
+        let _ = write_msg(&mut send, &Reply::Err(msg.into())).await;
         return;
     }
-    let reader = tokio::spawn(async move {
+    struct RemoteUdpCleanup {
+        flows: crate::transport::UdpFlows,
+        flow_id: u32,
+        reader: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for RemoteUdpCleanup {
+        fn drop(&mut self) {
+            if let Some(r) = self.reader.take() {
+                r.abort();
+            }
+            self.flows.lock().unwrap().remove(&self.flow_id);
+        }
+    }
+    let mut cleanup = RemoteUdpCleanup { flows: udp_flows.clone(), flow_id, reader: None };
+    if write_msg(&mut send, &Reply::Ok).await.is_err() {
+        return;
+    }
+    cleanup.reader = Some(tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
         while let Ok(n) = sock.recv(&mut buf).await {
             crate::transport::send_udp_datagram(&conn, flow_id, &buf[..n]);
         }
-    });
+    }));
     let mut probe = [0u8; 1];
     let _ = recv.read(&mut probe).await;
-    reader.abort();
-    udp_flows.lock().unwrap().remove(&flow_id);
+    drop(cleanup);
     debug!("remote udp forward from {origin} closed");
 }
 

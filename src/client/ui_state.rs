@@ -40,11 +40,14 @@ pub struct Prefs {
     pub transport: String,
     /// Use plain ssh when the host has no qshd (`--full`).
     pub ssh_fallback: bool,
+    /// Record interactive sessions to `~/.config/qsh/recordings/*.cast`.
+    #[serde(default)]
+    pub record: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { transport: "auto".into(), ssh_fallback: true }
+        Prefs { transport: "auto".into(), ssh_fallback: true, record: false }
     }
 }
 
@@ -129,7 +132,7 @@ mod tests {
         assert!(s.fresh_probe("a", "h:1", 1000 + PROBE_TTL - 1).is_some());
         assert!(s.fresh_probe("a", "h:1", 1000 + PROBE_TTL).is_none(), "too old");
         assert!(s.fresh_probe("a", "h:2", 1001).is_none(), "another endpoint");
-        s.prefs.insert("a".into(), Prefs { transport: "tcp".into(), ssh_fallback: false });
+        s.prefs.insert("a".into(), Prefs { transport: "tcp".into(), ssh_fallback: false, record: true });
         s.save(home.path()).unwrap();
         assert_eq!(UiState::load(home.path()), s);
         std::fs::write(path(home.path()), "garbage = [").unwrap();

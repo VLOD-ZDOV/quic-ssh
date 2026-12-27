@@ -166,6 +166,9 @@ enum Cmd {
     Update {
         /// Release tag instead of the latest, for example v1.0.2
         version: Option<String>,
+        /// Replace a custom-feature or hardened build with the standard prebuilt release
+        #[arg(long)]
+        force: bool,
     },
     /// Experimental: reach a qshd behind NAT by punching a UDP hole
     #[cfg(feature = "punch")]
@@ -718,7 +721,7 @@ async fn tool_main(cli: ToolCli) -> Result<i32> {
             let dests = multi::destinations(&all, &groups, &hosts)?;
             multi::run(&dests, &command, parallel, &cli.conn.as_args(), json).await
         }
-        Cmd::Update { version } => update(version.as_deref()),
+        Cmd::Update { version, force } => update(version.as_deref(), force),
         #[cfg(feature = "punch")]
         Cmd::Punch { cmd } => {
             use qsh::punch;
@@ -755,9 +758,49 @@ async fn tool_main(cli: ToolCli) -> Result<i32> {
 
 const RELEASES: &str = "https://github.com/VLOD-ZDOV/quic-ssh/releases";
 
+/// Features that differ from the standard prebuilt release binary.
+fn custom_build_differences() -> Vec<&'static str> {
+    let mut diff = Vec::new();
+    for (name, on) in [
+        ("no-shell", !cfg!(feature = "shell")),
+        ("no-exec", !cfg!(feature = "exec")),
+        ("no-punch", !cfg!(feature = "punch")),
+        ("no-pair", !cfg!(feature = "pair")),
+        ("no-tofu", !cfg!(feature = "tofu")),
+        ("no-forwarding", !cfg!(feature = "forwarding")),
+        ("no-agent", !cfg!(feature = "agent")),
+        ("no-x11", !cfg!(feature = "x11")),
+        ("no-tunnel", !cfg!(feature = "tunnel")),
+        ("no-persist", !cfg!(feature = "persist")),
+        ("no-sharing", !cfg!(feature = "sharing")),
+        ("no-password", !cfg!(feature = "password")),
+        ("no-root-login", !cfg!(feature = "root-login")),
+        ("no-user-rc", !cfg!(feature = "user-rc")),
+        ("no-files", !cfg!(feature = "files")),
+        ("no-compress", !cfg!(feature = "compress")),
+        ("no-speed", !cfg!(feature = "speed")),
+        ("no-ui", !cfg!(feature = "ui")),
+        ("no-predict", !cfg!(feature = "predict")),
+        ("hardened", cfg!(feature = "hardened")),
+        ("pam", cfg!(feature = "pam")),
+    ] {
+        if on {
+            diff.push(name);
+        }
+    }
+    diff
+}
+
 /// Runs the release's installer in update mode on the directory this qsh is
 /// in, once the release's signed `SHA256SUMS` checks out and lists it.
-fn update(version: Option<&str>) -> Result<i32> {
+fn update(version: Option<&str>, force: bool) -> Result<i32> {
+    let custom = custom_build_differences();
+    if !custom.is_empty() && !force {
+        bail!(
+            "this qsh was built with custom features ({}); prebuilt releases include all default features.\nRebuild from source to keep your feature set, or run `qsh update --force` to switch to the standard release.",
+            custom.join(", ")
+        );
+    }
     if let Some(v) = version {
         if !v.starts_with('v') || !v[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
             bail!("not a release tag: {v} (for example v1.0.2)");
@@ -976,7 +1019,7 @@ fn save_connection(name: &str, dest: &str, a: &SshArgs, target: &Target) -> Resu
                 && !key.eq_ignore_ascii_case("httpsuseragent")
         });
         entry.options.insert(0, format!("HTTPSPath {path}"));
-        if target.https_mode != qsh::transport::HttpsMode::StreamOne {
+        if target.https_mode != qsh::transport::HttpsMode::Auto {
             entry.options.insert(0, format!("HTTPSMode {}", target.https_mode.as_str()));
         }
         if let Some(ua) = &target.https_user_agent {
@@ -1482,6 +1525,7 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
             predict: target.predict,
             quit: quit.clone(),
             forwarder: Some(forwarder.clone()),
+            record: a.record.clone(),
         },
     );
     // `-O exit` ends a master that runs a session too, like ssh's.

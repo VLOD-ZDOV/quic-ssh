@@ -6,36 +6,24 @@
 
 [![CI](https://github.com/VLOD-ZDOV/quic-ssh/actions/workflows/ci.yml/badge.svg)](https://github.com/VLOD-ZDOV/quic-ssh/actions/workflows/ci.yml)
 
-`qsh` is an `ssh` replacement that runs over **QUIC (UDP)**. If UDP is blocked, it falls back to **TLS over TCP** on its own: when QUIC has not answered within 0.7 s, TCP is tried too, and the first to connect is used. The server, `qshd`, listens on the same port (**4422** by default) over both UDP and TCP.
-
-[Native HTTPS through Caddy or Nginx](docs/https.md) is available in [v2.3.0](https://github.com/VLOD-ZDOV/quic-ssh/releases/tag/v2.3.0). After configuring the proxy and qshd, run `qsh -l alice https://site.com/qshdpath`. The client tries HTTP/3 on UDP/443 first, then HTTP/2 on TCP/443. Enabling `http_path` replaces direct listeners. Review IP rules because qshd sees the local proxy address.
+`qsh` is a drop-in `ssh` replacement over **QUIC (UDP)** with automatic **TLS-over-TCP** fallback (tried in parallel after 0.7 s) and [native HTTPS tunnels](docs/https.md) (HTTP/3 and HTTP/2, including `packet-up` mode for Cloudflare and buffering proxies). `qshd` listens on port **4422** (UDP + TCP) by default.
 
 Why QUIC:
 
-- **Faster connections:** on a 50 ms RTT link, running a command is 3.4× faster than with ssh (see [benchmarks](#benchmarks)).
-- **Better on bad networks:** BBR congestion control keeps throughput up under packet loss (Wi-Fi, mobile).
-- **No head-of-line blocking:** every session, port forward and copy has its own stream, so a slow `cp` never stalls your terminal.
-- **Survives client address changes** (NAT rebinding).
-- **Built-in keep-alive.**
+- **Faster connections:** 3.4× faster command execution at 50 ms RTT than OpenSSH (see [benchmarks](#benchmarks)).
+- **Better on lossy networks:** BBR congestion control keeps throughput up on Wi-Fi and mobile links.
+- **No head-of-line blocking:** sessions, port forwards and file copies use independent streams.
+- **Seamless network roaming:** QUIC connection migration recovers across Wi-Fi / 4G / VPN IP changes without dropping sessions or forwards.
 
-Features:
+Key features:
 
-- interactive shell with a PTY, window resizing and exit codes;
-- remote commands (`qsh host cmd`) with stdin/stdout/stderr;
-- forwarding: local (`-L`), remote (`-R`), SOCKS proxies (`-D`, `-R port`), stdio (`-W`), Unix sockets, X11 (`-X`/`-Y`), tunnel devices (`-w`), jump hosts (`-J`) and `ProxyCommand`; added and cancelled while connected with `~C` or `-O forward`/`-O cancel`;
-- file copy, including directories (`qsh cp -r`); a single file cut off half-way goes on where it stopped when copied again;
-- the same command-line options as `ssh`, so `sftp`, `scp`, `rsync`, `git` and `sshfs` can run over qsh;
-- **sessions that survive network outages:** after a lost connection, qsh reconnects by itself and the shell is still there, with the output you missed;
-- **compressed output:** on by default, with a known risk you should read about (see [Compression](#compression));
-- key login with any SSH key (Ed25519, ECDSA, RSA, security keys), ssh-agent and agent forwarding (`-A`), OpenSSH user and host certificates;
-- optional one-time codes (TOTP) as a second factor, built in, and optional passwords; PAM (`pam_access`, `pam_limits`, `pam_systemd`) in builds with the `pam` feature;
-- sshd's server controls: `allow_users`/`deny_users` and groups, `permit_root_login`, `[[match]]` blocks, `force_command`, `chroot_directory` with a built-in `internal-sftp`, banner, motd, `~/.ssh/rc`, per-source penalties, `qshd -t`/`-T` and reload on SIGHUP;
-- pairing with a one-time code, so you never copy keys by hand;
-- host aliases from your existing `~/.ssh/config` (`qsh myserver`).
+- **Drop-in SSH compatibility:** PTY shell, remote commands, `-L`/`-R`/`-D`/`-W`/Unix/X11/`-w`/`-J`/`ProxyCommand`, `~/.ssh/config`, and direct use with `sftp`, `scp`, `rsync`, `git` and `sshfs`.
+- **Survives outages:** persistent sessions with mosh-style predictive echo, clean single-line reconnect status, and instant cancel with `Ctrl+C`, `Ctrl+D`, or `~.`.
+- **Native HTTPS tunnels:** `qsh https://site.com/qshdpath` via Caddy, Nginx or Cloudflare (`HTTPSMode auto` tries `stream-one` and falls back to pipelined `packet-up`; custom `HTTPSUserAgent` and `HTTPSCAFile`).
+- **Built-in tools:** `qsh ui` (interactive host menu with live `⚡live`/`↻resume` badges, speed test, forwards presets, file upload picker and snippets library), `qshd ui` (interactive server config + per-user `[[match]]` editor with live security warnings), `qsh cp` (zstd + resume + `-r`), `qsh pair` (SPAKE2 code), `qsh multi`, `qsh speed`, `qsh doctor`, `--record file.cast` (asciinema v2), and `~i` live connection info.
+- **Security:** post-quantum TLS 1.3 (`X25519MLKEM768`), Ed25519/ECDSA/RSA/FIDO2 keys, ssh-agent (`-A`), OpenSSH user/host certificates, built-in TOTP 2FA, optional passwords/PAM, `chroot_directory` + `internal-sftp`, per-source penalties and `[[match]]` rules.
 
 ## Installation
-
-### Install script
 
 Linux, macOS and Termux:
 
@@ -43,17 +31,15 @@ Linux, macOS and Termux:
 curl -fsSL https://github.com/VLOD-ZDOV/quic-ssh/releases/latest/download/install.sh | sh
 ```
 
-It asks whether to install only the client (`qsh`) or the client and the server (`qsh` + `qshd`), and, for the server, whether to run qshd as a service that starts at boot (systemd, launchd, or termux-services). It puts the programs in `/usr/local/bin` (asking for sudo), or in `~/.local/bin` when there is no sudo, and checks the download against `SHA256SUMS`. A service file that is already there is kept as it is. To skip the questions: `... | sh -s -- --server --service` (or `--client`, `--no-service`). It also asks whether to share one connection per host for 10 minutes (`ControlMaster`), so that a one-time code is typed once and later `qsh` and `qsh cp` runs skip the login (`--share` / `--no-share`); the server can limit that with `totp_valid_for`. For the server it also asks the port and whether one-time codes are off, optional or required (`--port 2222`, `--totp required`); Enter keeps the default, `s` skips the question, and `--defaults` asks nothing more. The answers go into the config qshd creates, where everything else stays commented out.
+Interactive installer for client or client+server (with optional systemd/launchd/termux-services, `ControlMaster` sharing, port and TOTP). Non-interactive flags: `--client`, `--server`, `--service`, `--no-service`, `--share`, `--no-share`, `--port 2222`, `--totp required`, `--defaults`.
 
-Windows (qsh and qshd), in PowerShell:
+Windows (PowerShell):
 
 ```powershell
 irm https://github.com/VLOD-ZDOV/quic-ssh/releases/latest/download/install.ps1 | iex
 ```
 
-It installs `qsh.exe` to `%LOCALAPPDATA%\Programs\qsh` and adds that folder to your `PATH`.
-
-To update later, run `qsh update`. It installs the latest release to the same folder, updates qshd too if it sits next to qsh, and restarts a running qshd service. The restart closes the qsh sessions open on that server, so it asks first when run in a terminal; tmux, screen and `nohup` jobs keep running with the unit files from `contrib/` (`KillMode=process`, as for sshd). `qsh update v1.0.2` installs a given release. Releases are signed: `qsh update` first checks the signature of the release's `SHA256SUMS` against the release key built into qsh, then runs that release's installer only if its checksum is listed there, and the installer checks the archive against the same list. A release whose files were replaced, or one older than the installed qsh (unless asked for by name), is refused. Releases from before signing cannot be installed with `qsh update`; use the install script for them.
+To update later, run `qsh update` (or `qsh update vX.Y.Z`). Releases are verified against the built-in release signing key (`SHA256SUMS.sig`). Custom-feature or `hardened` builds refuse `qsh update` by default so they are not silently replaced by the standard release (pass `--force` to override).
 
 <details>
 <summary><b>Prebuilt binaries</b></summary>
@@ -241,7 +227,7 @@ Options work as in `ssh`: they can be combined (`-tt`, `-NL…`), placed after t
 
 </details>
 
-In a session, `~.` at the start of a line disconnects, even when the server no longer responds. `~C` opens a command line to add forwards (`-L`, `-R`, `-D`) or cancel them (`-KL`, `-KR`, `-KD`), `~#` lists them, `~^Z` suspends qsh, `~?` lists the escapes and `~~` sends a literal `~`.
+In a session, `~.` at the start of a line disconnects, even when the server no longer responds. `~C` opens a command line to add forwards (`-L`, `-R`, `-D`) or cancel them (`-KL`, `-KR`, `-KD`), `~#` lists them, `~i` shows live connection info (transport, post-quantum key exchange, traffic, uptime), `~^Z` suspends qsh, `~?` lists the escapes and `~~` sends a literal `~`. Pass `--record session.cast` to record terminal output in asciinema v2 format.
 
 ### Keys, ssh-agent and certificates
 
@@ -405,7 +391,7 @@ The session stays encrypted end to end: the public host only passes the bytes on
 - **Connecting:** **⏎ / tap** connects (with `--full` by default, so hosts without qshd open with plain ssh). When the session ends you return to the menu. Recently used hosts move to the top.
 - **One-off connection:** **`c`** connects once to `user@host[:port]` without saving anything.
 - **Saved connections:**
-  - **`n`** adds one: name, address, user, port, key file, ssh options, transport (auto/QUIC/TCP), and whether to fall back to ssh. **ssh options** takes ssh's own flags, such as `-L 8080:localhost:80 -D 1080 -A -C` or `-o ServerAliveInterval=30`; they are saved as config lines (`LocalForward` and so on), and ssh gets them too when it takes over.
+  - **`n`** adds one: name, address, user, port, key file, ssh options, groups, transport (auto/QUIC/TCP), ssh fallback, session recording (`.cast`), and optional HTTPS tunnel path/mode (`HTTPSPath`/`HTTPSMode`). **ssh options** takes ssh's own flags, such as `-L 8080:localhost:80 -D 1080 -A -C` or `-o ServerAliveInterval=30`; they are saved as config lines (`LocalForward` and so on), and ssh gets them too when it takes over.
   - **`e`** edits a saved connection, and **`d`** deletes it.
   - From the command line, `--save NAME` after the host keeps a connection with its port, user, key, forwards and other options, and then connects as usual. A name that is already saved needs `--force`. A remote command, `-W`, `-g` and `--transport` are not saved (qsh says so).
   - They are stored in `~/.config/qsh/ui-hosts` (ssh_config syntax), so `qsh NAME` works on the command line too.
@@ -413,8 +399,8 @@ The session stays encrypted end to end: the public host only passes the bytes on
 - **History:** **`Tab`** shows the history with the result of each connection. **⏎** connects again, **`a`** saves an entry as a connection, **`d`** removes it.
 - **Groups:** the **`e`** form has a *groups* field (e.g. `web prod`), for any host. Groups show as `#web` tags. **`/#web`** shows exactly that group (plain `/web` matches names, addresses and groups containing "web"), and **`x`** runs one command on every host shown (`qsh multi`; without a filter, on all of them). They are kept in `~/.config/qsh/groups`.
 - **Speed test:** **`s`** runs it with a speedometer: latency (5 pings), then 5 s download and 5 s upload, with a live needle and graph.
-- **Port forwards:** **`f`** lists the host's forwards. **`a`** adds one by picking what it does (open a server's port here, share a port of this machine with the server, or a SOCKS proxy) and typing the ports; **`d`** removes one; **`⏎`** connects with them and **`t`** opens just the tunnel, without a shell. A saved connection keeps its forwards; for other hosts, added ones are for the next connection only.
-- **Other keys:** **`p`** pairs with a code from `qshd pair`, **`/`** filters, **`?`** lists every key (the footer of a narrow screen has room for only a few), **`q`** quits.
+- **Port forwards:** **`f`** lists the host's forwards. Quick presets: **`1`** (open a server web/app port locally), **`2`** (one-key SOCKS5 proxy on `:1080`), **`3`** (share a local port with the server); **`a`** adds a custom forward; **`d`** removes one; **`⏎`** connects with them and **`t`** opens just the tunnel, without a shell. A saved connection keeps its forwards; for other hosts, added ones are for the next connection only.
+- **Files, snippets and recovery:** **`u`** opens a local file picker to upload with arrow keys (`:` downloads `:remote`, `m` opens the manual `qsh cp` line), **`S`** opens saved command snippets (`~/.config/qsh/snippets.toml`) to run on one host or all shown hosts, **`i`** installs `qshd` on an SSH-only host in one step (shell-agnostic via `sh -c`), **`F`** resets a changed host key (`qsh forget`), **`p`** pairs with a code from `qshd pair`, **`/`** filters, **`?`** lists every key, **`q`** quits.
 - **Screens:** the layout adapts to narrow phone screens, and the mouse and touch work (scroll, tap).
 
 </details>

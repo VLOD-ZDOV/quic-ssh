@@ -18,6 +18,8 @@ pub mod pam;
 mod penalty;
 mod persist;
 pub mod transfer;
+#[cfg(feature = "ui")]
+pub mod tui;
 mod sftp;
 #[cfg(unix)]
 mod x11;
@@ -750,12 +752,20 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             return Ok(());
         }
     }
+    // Server-wide limits go into the grant before checking resume ownership so
+    // a token from a differently-restricted key cannot bypass 2FA or widen grants.
+    if let Some(c) = &cfg.force_command {
+        grant.restrictions.command = Some(c.clone());
+    }
+    if !cfg.permit_tty {
+        grant.restrictions.no_pty = true;
+    }
     // Resuming a session that this user started after a full login: the
     // session token stands in for the second factor. Such a connection may
     // resume that one session and carry on its forwards, nothing else (see
     // StreamCtx::resume_only and `goes_on`).
     if let Some(token) = &resume {
-        if !state.sessions.owns(token, user.uid) {
+        if !state.sessions.owns(token, user.uid, &grant.restrictions) {
             write_msg(&mut send, &Reply::Err(persist::GONE.into())).await?;
             return Ok(());
         }
@@ -805,17 +815,10 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
     write_msg(&mut send, &welcome).await?;
     drop(startup);
 
-    // Server-wide limits go into the grant, so they are part of what a
-    // resumed session must match too.
-    if let Some(c) = &cfg.force_command {
-        grant.restrictions.command = Some(c.clone());
-    }
-    if !cfg.permit_tty {
-        grant.restrictions.no_pty = true;
-    }
     let user = Arc::new(user);
     let grant = Arc::new(grant);
     let sessions_limit = Arc::new(Semaphore::new(cfg.max_sessions));
+    let remote_listeners = Arc::new(Semaphore::new(MAX_REMOTE_LISTENERS));
     // A shared connection outlives the code it was opened with only so long.
     let code_expires = (code_given && cfg.totp_valid_for > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.totp_valid_for));
     let agent = Arc::new(agent::AgentSocket::default());
@@ -827,7 +830,7 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
     // finished sending on their stream.
     let (closed_tx, closed_rx) = watch::channel(false);
     while let Some((send, recv)) = conn.accept_bi().await {
-        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit, udp_flows, next_udp_flow) = (
+        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit, remote_listeners, udp_flows, next_udp_flow) = (
             user.clone(),
             state.clone(),
             closed_rx.clone(),
@@ -838,6 +841,7 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             resume.clone(),
             cfg.clone(),
             sessions_limit.clone(),
+            remote_listeners.clone(),
             udp_flows.clone(),
             next_udp_flow.clone(),
         );
@@ -849,6 +853,7 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
                 state: &state,
                 cfg: &cfg,
                 sessions: &sessions_limit,
+                remote_listeners: &remote_listeners,
                 agent: &agent,
                 x11: &x11,
                 resume_only: resume.as_deref(),
@@ -900,6 +905,8 @@ struct StreamCtx<'a> {
     cfg: &'a ServerConfig,
     /// Session slots of this connection (max_sessions).
     sessions: &'a Arc<Semaphore>,
+    /// Remote forwarding listener slots of this connection.
+    remote_listeners: &'a Arc<Semaphore>,
     agent: &'a agent::AgentSocket,
     x11: &'a x11::X11,
     /// Logged in with `Hello::Resume` (no second factor): only this session may be resumed.
@@ -911,7 +918,7 @@ struct StreamCtx<'a> {
 }
 
 async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_>, closed: watch::Receiver<bool>) -> Result<()> {
-    let StreamCtx { conn, user, grant, state, cfg, sessions, agent, x11, resume_only, code_expires, udp_flows, next_udp_flow } = ctx;
+    let StreamCtx { conn, user, grant, state, cfg, sessions, remote_listeners, agent, x11, resume_only, code_expires, udp_flows, next_udp_flow } = ctx;
     let request = match read_msg(&mut recv).await {
         Ok(r) => r,
         // A request type from a newer client: say so instead of dropping the stream.
@@ -1100,7 +1107,10 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
             if !cfg.may_listen(listening, port) {
                 return write_msg(&mut send, &Reply::Err(format!("listening on port {port} is not permitted (permit_listen)"))).await;
             }
-            remote_forward(send, recv, conn.clone(), user, cfg.gateway_ports, &bind, port).await
+            let Ok(_listener_slot) = remote_listeners.clone().try_acquire_owned() else {
+                return write_msg(&mut send, &Reply::Err(format!("too many remote forwardings (at most {MAX_REMOTE_LISTENERS})"))).await;
+            };
+            remote_forward(send, recv, conn.clone(), user, cfg.gateway_ports, &bind, port, closed).await
         }
         Request::Upload { .. }
         | Request::Download { .. }
@@ -1179,7 +1189,7 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
                 .then(|| crate::platform::other_loopback(&host))
                 .flatten()
                 .filter(|other| limits.may_open(other, port) && cfg.may_open(other, port));
-            direct_udp(send, recv, conn.clone(), udp_flows.clone(), flow_id, &host, port, fallback, closed).await
+            direct_udp(send, recv, conn.clone(), user, udp_flows.clone(), flow_id, &host, port, fallback, closed).await
         }
         Request::RemoteUdpForward { bind, port } => {
             if conn.max_datagram_size().is_none() {
@@ -1204,6 +1214,9 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
             if !cfg.may_listen(listening, port) {
                 return write_msg(&mut send, &Reply::Err(format!("listening on port {port} is not permitted (permit_listen)"))).await;
             }
+            let Ok(_listener_slot) = remote_listeners.clone().try_acquire_owned() else {
+                return write_msg(&mut send, &Reply::Err(format!("too many remote forwardings (at most {MAX_REMOTE_LISTENERS})"))).await;
+            };
             remote_udp_forward(send, recv, conn.clone(), user, cfg.gateway_ports, &bind, port, udp_flows.clone(), next_udp_flow.clone(), closed).await
         }
         Request::Upload { path, name, size, mode } => {
@@ -1264,7 +1277,10 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
             if !limits.permit_listen.is_empty() || cfg.limits_listen() {
                 return write_msg(&mut send, &Reply::Err("Unix socket forwarding is not allowed with permit_listen/permitlisten".into())).await;
             }
-            remote_forward_local(send, recv, conn.clone(), user, cfg, &path).await
+            let Ok(_listener_slot) = remote_listeners.clone().try_acquire_owned() else {
+                return write_msg(&mut send, &Reply::Err(format!("too many remote forwardings (at most {MAX_REMOTE_LISTENERS})"))).await;
+            };
+            remote_forward_local(send, recv, conn.clone(), user, cfg, &path, closed).await
         }
         #[cfg(unix)]
         Request::X11Forward { proto, cookie, screen } => {
@@ -1355,7 +1371,9 @@ fn subsystem_command(cfg: &ServerConfig, user: &User, name: &str) -> Option<Stri
 fn nologin(path: &std::path::Path) -> Option<String> {
     std::fs::symlink_metadata(path).ok()?;
     let mut text = String::new();
-    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(std::fs::File::open(path).ok()?, 1024), &mut text);
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(file, 1024), &mut text);
+    }
     let text: String = text.chars().filter(|&c| !crate::proto::hidden(c) || c == '\n').collect();
     let text = text.trim();
     Some(if text.is_empty() { "logins are disabled (/etc/nologin)".into() } else { text.to_string() })
@@ -1436,8 +1454,14 @@ fn remote_listen_addrs(gateway: GatewayPorts, bind: &str, port: u16) -> Option<V
     })
 }
 
+/// Concurrent `-R` listeners allowed per connection.
+const MAX_REMOTE_LISTENERS: usize = 64;
+/// Concurrent forwarded connections allowed per `-R` listener.
+const MAX_FORWARD_CONNECTIONS: usize = 256;
+
 /// `-R`: listens on the server and hands each connection to the client on a
 /// server-opened stream, until the client closes the request stream.
+#[allow(clippy::too_many_arguments)]
 async fn remote_forward(
     mut send: SendHalf,
     mut recv: RecvHalf,
@@ -1446,6 +1470,7 @@ async fn remote_forward(
     gateway: GatewayPorts,
     bind: &str,
     port: u16,
+    mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
     // Windows has no privileged ports (and no uid 0: see users_windows.rs).
@@ -1499,11 +1524,17 @@ async fn remote_forward(
         })
         .collect();
     let mut probe = [0u8; 1];
+    let slots = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
     loop {
         tokio::select! {
             Some((tcp, origin)) = rx.recv() => {
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    debug!("-R connection from {origin}: too many concurrent forwarded connections");
+                    continue;
+                };
                 let conn = conn.clone();
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let _ = tcp.set_nodelay(true);
                     let result = async {
                         let (mut s, r) = conn.open_bi().await?;
@@ -1518,6 +1549,7 @@ async fn remote_forward(
             }
             // The client closed the request stream (or the connection is gone).
             _ = recv.read(&mut probe) => break,
+            _ = async { let _ = closed.wait_for(|c| *c).await; } => break,
         }
     }
     for a in acceptors {
@@ -1553,6 +1585,7 @@ async fn direct_udp(
     mut send: SendHalf,
     mut recv: RecvHalf,
     conn: Arc<Conn>,
+    user: &User,
     udp_flows: crate::transport::UdpFlows,
     flow_id: u32,
     host: &str,
@@ -1574,7 +1607,25 @@ async fn direct_udp(
     if let Some(msg) = err {
         return write_msg(&mut send, &Reply::Err(msg.into())).await;
     }
-    let sock = match connect_udp_target(host, port, fallback).await {
+    let testing = cfg!(debug_assertions) && std::env::var_os("QSHD_TEST_FORWARD_HELPER").is_some();
+    #[cfg(unix)]
+    let connected = if user.switches() || testing {
+        let mut res = connect_udp_as(user, host, port).await;
+        if let (Err(_), Some(other)) = (&res, fallback) {
+            if let Ok(s) = connect_udp_as(user, other, port).await {
+                res = Ok(s);
+            }
+        }
+        res
+    } else {
+        connect_udp_target(host, port, fallback).await
+    };
+    #[cfg(not(unix))]
+    let connected = {
+        let _ = (user, testing);
+        connect_udp_target(host, port, fallback).await
+    };
+    let sock = match connected {
         Ok(s) => Arc::new(s),
         Err(e) => return write_msg(&mut send, &Reply::Err(format!("udp connect {host}:{port}: {e:#}"))).await,
     };
@@ -1654,12 +1705,18 @@ async fn remote_udp_forward(
     let Some(addrs) = remote_listen_addrs(gateway, bind, port) else {
         return write_msg(&mut send, &Reply::Err(format!("cannot listen on {bind:?}: give an address, not a host name"))).await;
     };
+    let as_user = user.switches() || cfg!(debug_assertions) && std::env::var_os("QSHD_TEST_FORWARD_HELPER").is_some();
     let mut listeners = Vec::new();
     let mut bound_port = port;
     let mut last_err = None;
     for mut addr in addrs {
         addr.set_port(bound_port);
-        match tokio::net::UdpSocket::bind(addr).await {
+        let listener = if as_user {
+            listen_udp_as(user, addr).await
+        } else {
+            crate::platform::listen_udp(addr).map_err(Into::into)
+        };
+        match listener {
             Ok(s) => {
                 bound_port = s.local_addr()?.port();
                 listeners.push(Arc::new(s));
@@ -1711,6 +1768,7 @@ async fn remote_udp_forward(
     type Peers = Arc<std::sync::Mutex<HashMap<(usize, SocketAddr), (u32, Arc<AtomicU64>)>>>;
     let peers: Peers = Arc::default();
     let epoch = tokio::time::Instant::now();
+    let closed_tpl = closed.clone();
     let mut probe = [0u8; 1];
     loop {
         tokio::select! {
@@ -1722,25 +1780,33 @@ async fn remote_udp_forward(
                     crate::transport::send_udp_datagram(&conn, flow_id, &payload);
                     continue;
                 }
-                if udp_flows.lock().unwrap().len() >= MAX_UDP_FLOWS {
+                let flow_id = alloc_server_udp_flow(&next_udp_flow);
+                let sock = listeners[idx].clone();
+                let inserted = {
+                    let mut flows = udp_flows.lock().unwrap();
+                    if flows.len() >= MAX_UDP_FLOWS || flows.contains_key(&flow_id) {
+                        false
+                    } else {
+                        flows.insert(flow_id, crate::transport::UdpSink::ToPeer { sock, peer: origin });
+                        true
+                    }
+                };
+                if !inserted {
                     continue;
                 }
-                let flow_id = alloc_server_udp_flow(&next_udp_flow);
                 let last = Arc::new(AtomicU64::new(now));
-                let sock = listeners[idx].clone();
-                udp_flows.lock().unwrap().insert(flow_id, crate::transport::UdpSink::ToPeer { sock, peer: origin });
                 peers.lock().unwrap().insert((idx, origin), (flow_id, last.clone()));
 
-                let (conn, udp_flows, peers) = (conn.clone(), udp_flows.clone(), peers.clone());
+                let (conn, udp_flows, peers, mut flow_closed) = (conn.clone(), udp_flows.clone(), peers.clone(), closed_tpl.clone());
                 tokio::spawn(async move {
-                    let opened = async {
+                    let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
                         let (mut s, mut r) = conn.open_bi().await?;
                         write_msg(&mut s, &crate::proto::Opened::ForwardedUdp { flow_id, port: bound_port, origin: origin.to_string() }).await?;
                         crate::proto::expect_ok(&mut r).await?;
                         Ok::<_, anyhow::Error>((s, r))
-                    }
+                    })
                     .await;
-                    if let Ok((_s, mut r)) = opened {
+                    if let Ok(Ok((_s, mut r))) = opened {
                         crate::transport::send_udp_datagram(&conn, flow_id, &payload);
                         let mut p = [0u8; 1];
                         let idle = async {
@@ -1754,6 +1820,7 @@ async fn remote_udp_forward(
                         tokio::select! {
                             _ = r.read(&mut p) => {}
                             _ = idle => {}
+                            _ = flow_closed.wait_for(|c| *c) => {}
                         }
                     }
                     udp_flows.lock().unwrap().remove(&flow_id);
@@ -1761,7 +1828,7 @@ async fn remote_udp_forward(
                 });
             }
             _ = recv.read(&mut probe) => break,
-            _ = closed.wait_for(|c| *c) => break,
+            _ = async { let _ = closed.wait_for(|c| *c).await; } => break,
         }
     }
     drop(_tasks);
@@ -1786,6 +1853,31 @@ async fn listen_tcp_as(user: &User, addr: SocketAddr) -> Result<tokio::net::TcpL
 #[cfg(not(unix))]
 async fn listen_tcp_as(_: &User, addr: SocketAddr) -> Result<tokio::net::TcpListener> {
     Ok(crate::platform::listen_tcp(addr)?)
+}
+
+/// A UDP listener for `-R udp:` in system mode, bound by a helper running as
+/// the user (see `helpers::listen_udp_fd`).
+#[cfg(unix)]
+async fn listen_udp_as(user: &User, addr: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    let fd = socket_from_helper(user.helper(&["internal-listen-udp-fd", &addr.to_string()])?).await?;
+    let std = std::net::UdpSocket::from(fd);
+    std.set_nonblocking(true)?;
+    Ok(tokio::net::UdpSocket::from_std(std)?)
+}
+
+#[cfg(not(unix))]
+async fn listen_udp_as(_: &User, addr: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    Ok(crate::platform::listen_udp(addr)?)
+}
+
+#[cfg(unix)]
+/// `-L udp:` in system mode: a UDP socket connected by a helper running as
+/// the user so uid-based firewall and LSM rules apply.
+async fn connect_udp_as(user: &User, host: &str, port: u16) -> Result<tokio::net::UdpSocket> {
+    let fd = socket_from_helper(user.helper(&["internal-connect-udp-fd", host, &port.to_string()])?).await?;
+    let std = std::net::UdpSocket::from(fd);
+    std.set_nonblocking(true)?;
+    Ok(tokio::net::UdpSocket::from_std(std)?)
 }
 
 #[cfg(unix)]
@@ -1902,7 +1994,15 @@ fn receive_fd(sock: impl std::os::fd::AsFd) -> std::io::Result<Option<std::os::f
 
 #[cfg(unix)]
 /// `-R` from a Unix socket: like [`remote_forward`], on a socket file of the user's.
-async fn remote_forward_local(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<Conn>, user: &User, cfg: &ServerConfig, path: &str) -> Result<()> {
+async fn remote_forward_local(
+    mut send: SendHalf,
+    mut recv: RecvHalf,
+    conn: Arc<Conn>,
+    user: &User,
+    cfg: &ServerConfig,
+    path: &str,
+    mut closed: watch::Receiver<bool>,
+) -> Result<()> {
     use tokio::io::AsyncReadExt;
     let listener = match listen_unix_as(user, cfg, path).await {
         Ok(l) => l,
@@ -1911,6 +2011,7 @@ async fn remote_forward_local(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<
     write_msg(&mut send, &Reply::Ok).await?;
     info!("{}: {} listens on {path:?} (-R)", conn.remote_addr(), user.name);
     let mut probe = [0u8; 1];
+    let slots = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -1921,8 +2022,13 @@ async fn remote_forward_local(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<
                         continue;
                     }
                 };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    debug!("-R socket connection: too many concurrent forwarded connections");
+                    continue;
+                };
                 let (conn, path) = (conn.clone(), path.to_string());
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let result = async {
                         let (mut s, r) = conn.open_bi().await?;
                         write_msg(&mut s, &crate::proto::Opened::ForwardedStreamLocal { path }).await?;
@@ -1936,6 +2042,7 @@ async fn remote_forward_local(mut send: SendHalf, mut recv: RecvHalf, conn: Arc<
                 });
             }
             _ = recv.read(&mut probe) => break,
+            _ = async { let _ = closed.wait_for(|c| *c).await; } => break,
         }
     }
     Ok(())
@@ -2126,6 +2233,13 @@ mod tests {
         assert_eq!(nologin(&path).as_deref(), Some("down for maintenance[2J"));
         std::fs::write(&path, "").unwrap();
         assert_eq!(nologin(&path).as_deref(), Some("logins are disabled (/etc/nologin)"));
+        // An unreadable file or dangling symlink still blocks logins.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+            assert_eq!(nologin(&link).as_deref(), Some("logins are disabled (/etc/nologin)"));
+        }
     }
 
     #[test]

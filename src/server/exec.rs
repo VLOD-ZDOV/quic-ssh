@@ -789,7 +789,11 @@ mod windows {
                         let _ = input.write_all(&data).await;
                     }
                     Ok(Some(ClientMsg::Resize { cols, rows })) => resizer.resize(rows, cols),
-                    Ok(Some(ClientMsg::Compress)) => asked.store(true, Ordering::Relaxed),
+                    Ok(Some(ClientMsg::Compress)) => {
+                        if cfg!(feature = "compress") {
+                            asked.store(true, Ordering::Relaxed);
+                        }
+                    }
                     Ok(Some(_)) => {}
                     Err(e) if e.is::<crate::proto::Malformed>() => {}
                     Ok(None) | Err(_) => {
