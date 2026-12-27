@@ -1456,8 +1456,9 @@ fn remote_listen_addrs(gateway: GatewayPorts, bind: &str, port: u16) -> Option<V
 
 /// Concurrent `-R` listeners allowed per connection.
 const MAX_REMOTE_LISTENERS: usize = 64;
-/// Concurrent forwarded connections allowed per `-R` listener.
-const MAX_FORWARD_CONNECTIONS: usize = 256;
+/// Concurrent forwarded connections allowed per `-R` listener (above MAX_STREAMS
+/// so bursts past 512 queue on `open_bi` rather than failing, while still bounding FDs).
+const MAX_FORWARD_CONNECTIONS: usize = 1024;
 
 /// `-R`: listens on the server and hands each connection to the client on a
 /// server-opened stream, until the client closes the request stream.
