@@ -675,14 +675,15 @@ pub struct Login<'a> {
     pub user: &'a str,
     /// The user's group names (empty for an unknown user).
     pub groups: &'a [String],
-    pub addr: IpAddr,
+    /// Verified client IP, or `None` when behind an HTTP reverse proxy (`http_path`).
+    pub addr: Option<IpAddr>,
 }
 
 impl MatchBlock {
     fn matches(&self, who: &Login) -> bool {
         self.user.as_ref().is_none_or(|u| name_matches(u, who.user))
             && self.group.as_ref().is_none_or(|g| groups_match(g, who.groups))
-            && self.address.as_ref().is_none_or(|a| address_allowed(&a.join(","), who.addr))
+            && self.address.as_ref().is_none_or(|a| who.addr.is_some_and(|ip| address_allowed(&a.join(","), ip)))
     }
 
     fn conditions(&self) -> [(&'static str, &Option<Vec<String>>); 3] {
@@ -770,15 +771,20 @@ fn groups_match(patterns: &[String], groups: &[String]) -> bool {
 /// `user` or `user@addresses` from AllowUsers/DenyUsers. The addresses are
 /// a comma-separated list of wildcard patterns and CIDRs, `!` negating (a
 /// negated match rules the entry out), as in sshd.
-fn user_entry_matches(entry: &str, who: &Login) -> bool {
+/// When `who.addr` is `None` (untrusted loopback behind `http_path`), host-scoped
+/// entries fail closed: `unknown_matches = false` for `allow_users` (never allow),
+/// `true` for `deny_users` (always deny).
+fn user_entry_matches(entry: &str, who: &Login, unknown_matches: bool) -> bool {
     let (user, host) = match entry.rsplit_once('@') {
         Some((u, h)) => (u, Some(h)),
         None => (entry, None),
     };
-    let addr = who.addr.to_canonical();
-    let one = |p: &str| if p.contains('/') { cidr_contains(p, addr).unwrap_or(false) } else { address_matches(p, addr) };
     wildcard(user, who.user)
         && host.is_none_or(|h| {
+            let Some(addr) = who.addr.map(|ip| ip.to_canonical()) else {
+                return unknown_matches;
+            };
+            let one = |p: &str| if p.contains('/') { cidr_contains(p, addr).unwrap_or(false) } else { address_matches(p, addr) };
             let mut found = false;
             for p in h.split(',') {
                 match p.strip_prefix('!') {
@@ -1009,6 +1015,9 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
         if let Some(path) = &self.http_path {
             crate::transport::https::check_backend(self.listen, self.tcp, path)?;
+            if let Some(what) = self.needs_address() {
+                bail!("http_path cannot be combined with address-based rules ({what}): clients arrive from the loopback proxy");
+            }
         }
         for (name, value) in [
             ("max_connections", self.max_connections),
@@ -1280,10 +1289,10 @@ impl ServerConfig {
         if self.refuse_connection {
             return Some("refuse_connection is set".into());
         }
-        if self.deny_users.iter().any(|e| user_entry_matches(e, who)) {
+        if self.deny_users.iter().any(|e| user_entry_matches(e, who, true)) {
             return Some("listed in deny_users".into());
         }
-        if !self.allow_users.is_empty() && !self.allow_users.iter().any(|e| user_entry_matches(e, who)) {
+        if !self.allow_users.is_empty() && !self.allow_users.iter().any(|e| user_entry_matches(e, who, false)) {
             return Some("not listed in allow_users".into());
         }
         if let Some(g) = who.groups.iter().find(|g| self.deny_groups.iter().any(|p| wildcard(p, g))) {
@@ -1455,7 +1464,7 @@ mod tests {
     }
 
     fn who<'a>(user: &'a str, groups: &'a [String], addr: &str) -> Login<'a> {
-        Login { user, groups, addr: addr.parse().unwrap() }
+        Login { user, groups, addr: Some(addr.parse().unwrap()) }
     }
 
     #[test]

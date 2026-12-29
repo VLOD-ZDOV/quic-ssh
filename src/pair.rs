@@ -29,7 +29,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::keys::{create_private_dir, qsh_dir};
 use crate::keys::PublicKey;
-use crate::proto::{read_msg, write_msg, Reply};
+use crate::proto::{read_msg_capped, write_msg, Reply};
+
+/// Upper bound on pre-auth pairing frames (SPAKE2 message is 33 bytes, MAC 32 bytes).
+const PAIR_MSG_MAX: usize = 1024;
 
 pub const CODE_TTL: Duration = Duration::from_secs(600);
 /// Attempts one code allows: a mistyped code still works, and someone who
@@ -168,7 +171,7 @@ where
         &SpakeId::new(SPAKE_ID),
     );
     write_msg(send, &outbound).await?;
-    let inbound: Vec<u8> = read_msg(recv).await?;
+    let inbound: Vec<u8> = read_msg_capped(recv, PAIR_MSG_MAX).await?;
     state.finish(&inbound).map_err(|e| anyhow::anyhow!("pairing failed: {e:?}"))
 }
 
@@ -188,13 +191,13 @@ where
     let t = transcript(exporter, client_key, server_key);
     let key = spake(send, recv, code).await?;
     write_msg(send, &mac(&key, b"client", &t).finalize().into_bytes().to_vec()).await?;
-    match read_msg(recv).await? {
+    match read_msg_capped(recv, PAIR_MSG_MAX).await? {
         Reply::Ok => {}
         // The server's words: no control characters reach the terminal.
         Reply::Err(e) => bail!("{}", e.chars().filter(|&c| !crate::proto::hidden(c)).collect::<String>()),
         other => bail!("unexpected reply {other:?}"),
     }
-    let server_mac: Vec<u8> = read_msg(recv).await?;
+    let server_mac: Vec<u8> = read_msg_capped(recv, PAIR_MSG_MAX).await?;
     mac(&key, b"server", &t)
         .verify_slice(&server_mac)
         .map_err(|_| anyhow::anyhow!("server failed to prove the pairing code (possible MITM)"))
@@ -221,7 +224,7 @@ where
 {
     let t = transcript(exporter, client_key, server_key);
     let key = spake(send, recv, code).await?;
-    let client_mac: Vec<u8> = read_msg(recv).await?;
+    let client_mac: Vec<u8> = read_msg_capped(recv, PAIR_MSG_MAX).await?;
     if mac(&key, b"client", &t).verify_slice(&client_mac).is_err() {
         write_msg(send, &Reply::Err("wrong pairing code".into())).await?;
         bail!("wrong pairing code");

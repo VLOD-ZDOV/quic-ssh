@@ -213,7 +213,11 @@ const QUIET_REPEATS: std::time::Duration = std::time::Duration::from_secs(60);
 /// outlives the terminal it started on, and `eprint!` would panic then.
 fn say(text: &str) {
     use std::io::Write;
-    let _ = std::io::stderr().write_all(text.as_bytes());
+    let clean: String = text
+        .chars()
+        .filter(|&c| matches!(c, '\r' | '\n' | '\t') || !crate::proto::hidden(c))
+        .collect();
+    let _ = std::io::stderr().write_all(clean.as_bytes());
 }
 
 /// Reports that a forwarded connection could not be opened: once per target

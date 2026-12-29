@@ -98,6 +98,19 @@ pub fn write_tree(root: &Path, out: impl Write) -> Result<Stats> {
     Ok(stats)
 }
 
+/// Returns `true` if `name` is a single safe file/directory name component
+/// (not empty, `.`, `..`, no path separators or NUL, and on Windows no `:`
+/// drive/ADS prefix or reserved device name / trailing dot or space).
+pub fn safe_component(name: &str) -> bool {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    if cfg!(windows) && (name.contains(':') || windows_device(name)) {
+        return false;
+    }
+    true
+}
+
 /// Joins a tar entry path to `dest`, refusing anything but plain relative names.
 fn safe_join(dest: &Path, entry: &Path) -> Result<PathBuf> {
     let mut out = dest.to_path_buf();
@@ -106,7 +119,7 @@ fn safe_join(dest: &Path, entry: &Path) -> Result<PathBuf> {
         match c {
             // On Windows a later `C:x` would replace the whole path, and
             // `name:stream` writes to an alternate data stream.
-            Component::Normal(name) if cfg!(windows) && (name.to_string_lossy().contains(':') || windows_device(&name.to_string_lossy())) => {
+            Component::Normal(name) if !safe_component(&name.to_string_lossy()) => {
                 bail!("refusing unsafe path {:?} in the archive", entry)
             }
             Component::Normal(name) => {
@@ -370,8 +383,11 @@ mod at {
 /// existing directory, otherwise at `dest` itself (like `cp -r` and `scp -r`).
 /// Only the last component of `name` counts, and `.`/`..` are refused.
 pub fn tree_target(dest: &Path, name: &str) -> Result<PathBuf> {
+    if cfg!(windows) && name.contains(':') {
+        bail!("invalid name");
+    }
     let name = Path::new(name).file_name().context("invalid name")?;
-    if name == ".." || name == "." {
+    if !safe_component(&name.to_string_lossy()) {
         bail!("invalid name");
     }
     Ok(if dest.is_dir() { dest.join(name) } else { dest.to_path_buf() })

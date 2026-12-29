@@ -123,6 +123,10 @@ pub fn exe_path() -> Result<PathBuf> {
 
 pub fn set_session_scope(_on: bool) {}
 
+pub fn account_locked(_name: &str) -> bool {
+    false
+}
+
 /// The command name of the built-in SFTP server.
 pub const INTERNAL_SFTP: &str = "internal-sftp";
 /// As on Unix: a qshd built without `shell` and `exec` runs no program of the user's.

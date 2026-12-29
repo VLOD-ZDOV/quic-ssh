@@ -94,6 +94,8 @@ pub struct Target {
     /// /etc/qsh/known_hosts).
     pub known_hosts_read_also: Vec<PathBuf>,
     pub extra_user_files: usize,
+    /// True if `GlobalKnownHostsFile` was explicitly configured (including `none`).
+    pub custom_global_known_hosts: bool,
     /// `HashKnownHosts`: add host names hashed.
     pub hash_known_hosts: bool,
     /// `KnownHostsCommand` (run once per connection) and its output.
@@ -231,8 +233,11 @@ pub(crate) fn valid_host(host: &str) -> bool {
         || !host.contains('^') && host.split_once('%').is_none_or(|(addr, zone)| addr.contains(':') && !zone.is_empty() && zone.chars().all(|c| c.is_ascii_alphanumeric()));
     !host.is_empty()
         && !host.starts_with(['-', '@', '#'])
+        && host != "."
+        && host != ".."
+        && !host.contains("..")
         && cmd_safe
-        && !host.chars().any(|c| c.is_whitespace() || c.is_control() || "'`\"$\\;&<>|(){}*?,!".contains(c))
+        && !host.chars().any(|c| c.is_whitespace() || crate::proto::hidden(c) || "'`\"$\\;&<>|(){}*?,!/[]".contains(c))
 }
 
 /// `EscapeChar`: `none`, a single character, or `^X` for a control character.
@@ -262,6 +267,19 @@ impl Target {
         self.host_key_alias.as_deref().unwrap_or(&self.host)
     }
 
+    /// 128-bit connection hash for `%C` (`ControlPath`) and `RestoreSession`.
+    pub fn connection_hash(&self) -> String {
+        control::connection_hash_for(control::Endpoint {
+            host: &self.host,
+            port: self.port,
+            user: &self.user,
+            key_alias: self.host_key_alias.as_deref(),
+            proxy_jump: self.proxy_jump.as_deref(),
+            proxy_command: self.proxy_command.as_deref(),
+            https_path: self.https_path.as_deref(),
+        })
+    }
+
     /// Replaces ssh's tokens in commands: `%%`, `%C` (connection hash), `%d`
     /// (home), `%h` (host), `%i` (uid), `%j` (ProxyJump), `%L`/`%l` (local
     /// host name, short/full), `%n` (host as given), `%p` (port), `%r`
@@ -276,7 +294,7 @@ impl Target {
             }
             match chars.next() {
                 Some('%') => out.push('%'),
-                Some('C') => out.push_str(&control::connection_hash(&self.host, self.port, &self.user)),
+                Some('C') => out.push_str(&self.connection_hash()),
                 Some('d') => out.push_str(&home_dir().map(|h| h.display().to_string()).unwrap_or_default()),
                 Some('h') => out.push_str(&self.host),
                 Some('i') => out.push_str(&crate::platform::uid().to_string()),
@@ -436,6 +454,7 @@ impl Target {
         let tokens = config::PathTokens {
             home: home.unwrap_or(Path::new("")), host: &host, alias, user: &user, local: &local, port,
             key_alias: cfg.host_key_alias.as_deref(), jump: cfg.proxy_jump.as_deref(),
+            proxy_command: cfg.proxy_command.as_deref(), https_path: https_path.as_deref(),
         };
         let expand = |f: &str| tokens.expand(f).map_err(|e| ConfigError(e.to_string()));
         let identity_files = cfg.identity_files.iter().map(|f| expand(f)).collect::<Result<_, _>>()?;
@@ -449,6 +468,7 @@ impl Target {
         }
         let https_user_agent = cfg.https_user_agent;
         let known_hosts_file = cfg.user_known_hosts_file.as_deref().map(expand).transpose()?;
+        let custom_global_known_hosts = cfg.global_known_hosts_files.is_some();
         let global = cfg.global_known_hosts_files.clone().unwrap_or_else(|| vec![GLOBAL_KNOWN_HOSTS.to_string()]);
         let mut known_hosts_read_also = cfg.more_known_hosts_files.iter().filter(|f| !f.eq_ignore_ascii_case("none"))
             .map(|f| expand(f)).collect::<Result<Vec<_>, _>>()?;
@@ -506,6 +526,7 @@ impl Target {
             known_hosts_file,
             known_hosts_read_also,
             extra_user_files,
+            custom_global_known_hosts,
             hash_known_hosts: cfg.hash_known_hosts.unwrap_or(false),
             known_hosts_command: cfg.known_hosts_command,
             known_hosts_extra: None,
@@ -657,11 +678,13 @@ fn default_identity_paths() -> Result<[PathBuf; 2]> {
 pub fn load_identity(explicit: &[PathBuf], configured: &[PathBuf], create: bool, batch: bool) -> Result<Identity> {
     // No Ed25519 key: a throwaway one for TLS; agent keys and other key types
     // are offered after the handshake.
-    Ok(find_identity(explicit, configured, create, batch)?.unwrap_or_else(Identity::generate))
+    Ok(find_identity(explicit, configured, false, create, batch)?.unwrap_or_else(Identity::generate))
 }
 
 /// Like [`load_identity`], but `None` instead of a throwaway key.
-fn find_identity(explicit: &[PathBuf], configured: &[PathBuf], create: bool, batch: bool) -> Result<Option<Identity>> {
+/// Never falls back to default key paths when `explicit` or `configured`
+/// (`IdentityFile`) is non-empty or `identities_only` (`IdentitiesOnly yes`) is set.
+fn find_identity(explicit: &[PathBuf], configured: &[PathBuf], identities_only: bool, create: bool, batch: bool) -> Result<Option<Identity>> {
     if !explicit.is_empty() {
         if let Some(p) = explicit.iter().find(|p| Identity::is_ed25519_file(p)) {
             return Identity::load_with(p, !batch).map(Some);
@@ -676,14 +699,22 @@ fn find_identity(explicit: &[PathBuf], configured: &[PathBuf], create: bool, bat
         // Other key types are offered after the handshake.
         return Ok(None);
     }
-    // Config entries may list RSA/ECDSA keys for ssh; skip those (without asking for a passphrase).
-    for p in configured {
-        if p.exists() {
-            if Identity::is_ed25519_file(p) {
-                return Identity::load_with(p, !batch).map(Some);
+    if !configured.is_empty() {
+        // Config entries may list RSA/ECDSA/FIDO/.pub keys for ssh; skip those (without asking for a passphrase).
+        for p in configured {
+            if p.exists() {
+                if Identity::is_ed25519_file(p) {
+                    return Identity::load_with(p, !batch).map(Some);
+                }
+                tracing::debug!("skipping {}: not an ed25519 key", p.display());
             }
-            tracing::debug!("skipping {}: not an ed25519 key", p.display());
         }
+        if !create {
+            return Ok(None);
+        }
+    }
+    if identities_only && !create {
+        return Ok(None);
     }
     let paths = default_identity_paths()?;
     if let Some(p) = paths.iter().find(|p| p.exists()) {
@@ -695,6 +726,18 @@ fn find_identity(explicit: &[PathBuf], configured: &[PathBuf], create: bool, bat
         return Ok(Some(id));
     }
     Ok(None)
+}
+
+/// Finds OpenSSH's `tool` in PATH, skipping qsh itself (when qsh is
+/// installed as `ssh`, a plain lookup would find qsh again).
+pub fn find_openssh(tool: &str) -> Result<PathBuf> {
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let file = if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(&file))
+        .find(|c| c.is_file() && c.canonicalize().ok() != me)
+        .with_context(|| format!("OpenSSH's {tool} was not found in PATH"))
 }
 
 /// The pinned key for `host:port`, if any.
@@ -753,7 +796,7 @@ pub fn forget(target: &Target) -> Result<(usize, PathBuf)> {
 
 /// Runs `KnownHostsCommand` (tokens as for other commands; ssh's per-key
 /// tokens are not known before the handshake) and keeps its output, which
-/// is read like a known_hosts file.
+/// is read like a known_hosts file. Fails closed on any command error.
 fn with_known_hosts_command(target: &Target) -> Result<Target> {
     let mut t = target.clone();
     let Some(command) = &target.known_hosts_command else { return Ok(t) };
@@ -762,11 +805,16 @@ fn with_known_hosts_command(target: &Target) -> Result<Target> {
     let out = std::process::Command::new("/bin/sh").arg("-c").arg(&line).stdin(std::process::Stdio::null()).output();
     #[cfg(not(unix))]
     let out = std::process::Command::new("cmd").arg("/C").arg(&line).stdin(std::process::Stdio::null()).output();
-    match out {
-        Ok(o) if o.status.success() => t.known_hosts_extra = Some(Arc::new(String::from_utf8_lossy(&o.stdout).into_owned())),
-        Ok(o) => tracing::warn!("KnownHostsCommand {line:?} failed ({})", o.status),
-        Err(e) => tracing::warn!("KnownHostsCommand {line:?}: {e}"),
+    let o = out.with_context(|| format!("KnownHostsCommand {line:?} failed"))?;
+    if !o.status.success() {
+        let stderr = crate::proto::sanitize(&String::from_utf8_lossy(&o.stderr), 256);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            bail!("KnownHostsCommand {line:?} failed ({})", o.status);
+        }
+        bail!("KnownHostsCommand {line:?} failed ({}): {stderr}", o.status);
     }
+    t.known_hosts_extra = Some(Arc::new(String::from_utf8_lossy(&o.stdout).into_owned()));
     Ok(t)
 }
 
@@ -901,16 +949,27 @@ async fn open_any(target: &Target, opts: &ConnectOptions, tls: &HashMap<u16, rus
     Ok(conn)
 }
 
-/// Files with `@cert-authority` and `@revoked` lines: qsh's known_hosts and OpenSSH's.
+/// Files with `@cert-authority` and `@revoked` lines: qsh's known_hosts, plus
+/// OpenSSH's default files only when the user did not override
+/// `UserKnownHostsFile` / `GlobalKnownHostsFile` (and opened read-only so a
+/// symlinked system file such as NixOS `/etc/ssh/ssh_known_hosts` does not break logins).
 fn marker_files(target: &Target) -> Vec<KnownHosts> {
     let mut files = Vec::new();
     if let Ok((kh, _)) = known_hosts_for(target) {
         files.push(kh);
     }
-    if let Ok(home) = home_dir() {
-        files.push(KnownHosts::new(home.join(".ssh").join("known_hosts")));
+    let mut extra = Vec::new();
+    if target.known_hosts_file.is_none() {
+        if let Ok(home) = home_dir() {
+            extra.push(home.join(".ssh").join("known_hosts"));
+        }
     }
-    files.push(KnownHosts::new(PathBuf::from("/etc/ssh/ssh_known_hosts")));
+    if !target.custom_global_known_hosts {
+        extra.push(PathBuf::from("/etc/ssh/ssh_known_hosts"));
+    }
+    if !extra.is_empty() {
+        files.push(KnownHosts::with(None, extra, None, false));
+    }
     files
 }
 
@@ -1147,7 +1206,7 @@ fn refuse_proxy(target: &Target) -> Result<()> {
 
 async fn establish(target: &Target, opts: &ConnectOptions, via: Option<&Conn>) -> Result<Conn> {
     refuse_proxy(target)?;
-    let own = find_identity(&opts.identities, &target.identity_files, false, target.batch_mode)?;
+    let own = find_identity(&opts.identities, &target.identity_files, target.identities_only, false, target.batch_mode)?;
     let mut typed = None;
     let mut retries = LOGIN_RETRIES;
     let result = loop {
@@ -1322,31 +1381,49 @@ async fn shared_problem(conn: &Conn) -> Option<&'static str> {
 /// Connects, verifies the host key against known_hosts and logs in, going
 /// through the target's jump hosts (`-J`/`ProxyJump`) if it has any.
 pub async fn connect(target: &Target, opts: &ConnectOptions) -> Result<Conn> {
+    // Before any jump host or shared socket is used.
+    refuse_proxy(target)?;
+    let target = &with_known_hosts_command(target)?;
     // A resumed session logs in on its own: its master may be what went away.
     #[cfg(unix)]
     if let (true, None, Some(path)) = (opts.share, &opts.resume, &target.sharing.path) {
         if let Some(conn) = transport::shared::attach(path).await {
-            let problem = match shared_problem(&conn).await {
-                // Made without RequirePostQuantum, to a qshd that has no such key exchange.
-                None if target.require_post_quantum && !conn.post_quantum() => Some("it is not post-quantum (RequirePostQuantum)"),
-                other => other,
+            let port = if target_ports(target).contains(&conn.remote_addr().port()) {
+                conn.remote_addr().port()
+            } else {
+                target.port
             };
-            match problem {
-                // Sessions through it go on; new ones log in.
-                Some(why) => {
-                    tracing::info!("not using the shared connection: {why}; logging in again");
-                    let _ = transport::shared::control(path, transport::shared::Command::Stop).await;
+            let host_ok = match judge_host(target, port, conn.peer_key(), conn.host_cert())? {
+                HostTrust::Trusted(_) => Ok(()),
+                HostTrust::Unknown if opts.accept_new_host || target.host_key_policy == HostKeyPolicy::AcceptNew => Ok(()),
+                HostTrust::Unknown => Err("shared connection host key is not pinned in known_hosts".to_string()),
+                HostTrust::Refused(why) => Err(why),
+            };
+            match host_ok {
+                Err(why) => {
+                    tracing::warn!("not using shared connection at {}: {why}", path.display());
                 }
-                None => {
-                    tracing::info!("using the shared connection at {}", path.display());
-                    return Ok(conn);
+                Ok(()) => {
+                    let problem = match shared_problem(&conn).await {
+                        // Made without RequirePostQuantum, to a qshd that has no such key exchange.
+                        None if target.require_post_quantum && !conn.post_quantum() => Some("it is not post-quantum (RequirePostQuantum)"),
+                        other => other,
+                    };
+                    match problem {
+                        // Sessions through it go on; new ones log in.
+                        Some(why) => {
+                            tracing::info!("not using the shared connection: {why}; logging in again");
+                            let _ = transport::shared::control(path, transport::shared::Command::Stop).await;
+                        }
+                        None => {
+                            tracing::info!("using the shared connection at {}", path.display());
+                            return Ok(conn);
+                        }
+                    }
                 }
             }
         }
     }
-    // Before any jump host is contacted.
-    refuse_proxy(target)?;
-    let target = &with_known_hosts_command(target)?;
     let hops = jump_hosts(target, opts).await?;
     let mut conn = establish(target, opts, hops.last().map(|c| c.as_ref())).await?;
     conn.set_hops(hops);

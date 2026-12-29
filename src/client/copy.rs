@@ -93,12 +93,16 @@ pub async fn download_sources(conn: &Conn, pattern: &str, recursive: bool) -> Re
 /// could send a `.bashrc` for `*.log` (scp's CVE-2019-6111). Case is
 /// ignored, as a Windows server does.
 fn named_by(pattern: &str, path: &str) -> bool {
+    if path.chars().any(crate::proto::hidden) {
+        return false;
+    }
     let parts = |s: &str| s.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let (pattern, path) = (parts(pattern), parts(path));
     pattern.len() == path.len()
+        && path.last().is_some_and(|last| crate::tree::safe_component(last))
         && pattern.iter().zip(&path).all(|(part, name)| {
             let wild = crate::pattern::has_wildcard(part);
-            (!wild || !matches!(name.as_str(), "." | "..")) && crate::pattern::part_matches(part, name, true, wild)
+            (!wild || crate::tree::safe_component(name)) && crate::pattern::part_matches(part, name, true, wild)
         })
 }
 
@@ -148,11 +152,12 @@ where
     let mut last = start;
     let mut done = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
+    let safe_label = crate::proto::sanitize(label, 256);
     let draw = |done: u64, final_line: bool| {
         let secs = start.elapsed().as_secs_f64().max(0.001);
         let pct = done.saturating_mul(100).checked_div(total).unwrap_or(100);
         eprint!(
-            "\r{label}  {pct:3}%  {:>10}  {:>10}/s{}",
+            "\r{safe_label}  {pct:3}%  {:>10}  {:>10}/s{}",
             human(done),
             human((done as f64 / secs) as u64),
             if final_line { "\n" } else { "" }
@@ -285,7 +290,15 @@ async fn verdict(answer: &mut tokio::task::JoinHandle<Result<()>>) -> Option<Res
 
 pub async fn download(conn: &Conn, remote: &str, local: &Path, compressed: bool) -> Result<()> {
     let name = Path::new(remote).file_name().context("remote path has no file name")?;
-    let target = if local.is_dir() { local.join(name) } else { local.to_path_buf() };
+    let name_str = name.to_string_lossy();
+    let target = if local.is_dir() {
+        if !crate::tree::safe_component(&name_str) {
+            bail!("refusing unsafe file name {:?}", crate::proto::sanitize(&name_str, 128));
+        }
+        local.join(name)
+    } else {
+        local.to_path_buf()
+    };
     // A partial copy here from before: the server sends the rest if its
     // beginning matches (and everything otherwise).
     let partial = match std::fs::metadata(&target) {
@@ -347,11 +360,12 @@ pub async fn download(conn: &Conn, remote: &str, local: &Path, compressed: bool)
 }
 
 fn resuming(name: &str, offset: u64, size: u64) {
-    tracing::debug!("{name}: going on from byte {offset} of {size}");
+    let safe_name = crate::proto::sanitize(name, 256);
+    tracing::debug!("{safe_name}: going on from byte {offset} of {size}");
     if offset == size {
-        eprintln!("{name}: already complete");
+        eprintln!("{safe_name}: already complete");
     } else if std::io::stderr().is_terminal() {
-        eprintln!("{name}: going on from {} of {}", human(offset), human(size));
+        eprintln!("{safe_name}: going on from {} of {}", human(offset), human(size));
     }
 }
 

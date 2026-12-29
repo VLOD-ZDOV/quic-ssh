@@ -10,7 +10,7 @@
 
 Why QUIC:
 
-- **Faster connections:** 3.4× faster command execution at 50 ms RTT than OpenSSH (see [benchmarks](#benchmarks)).
+- **Faster connections:** 3.2× faster command execution at 50 ms RTT than OpenSSH (see [benchmarks](#benchmarks)).
 - **Better on lossy networks:** BBR congestion control keeps throughput up on Wi-Fi and mobile links.
 - **No head-of-line blocking:** sessions, port forwards and file copies use independent streams.
 - **Seamless network roaming:** QUIC connection migration recovers across Wi-Fi / 4G / VPN IP changes without dropping sessions or forwards.
@@ -677,17 +677,17 @@ Compared with OpenSSH 10 (`ssh`/`scp` with default settings). The network is emu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-connect-dark.svg">
-  <img alt="Connect and run true, ms, lower is better: ssh 87 / 631 / 1183 / 1000, qsh over QUIC 37 / 188 / 343 / 309, over TCP 15 / 217 / 420 / 337 (loopback, RTT 50 ms, RTT 100 ms with 1% loss, real server)." src="assets/bench-connect-light.svg">
+  <img alt="Connect and run true, ms, lower is better: ssh 86 / 643 / 1199 / 1000, qsh over QUIC 42 / 201 / 354 / 309, over TCP 19 / 229 / 432 / 337 (loopback, RTT 50 ms, RTT 100 ms with 1% loss, real server)." src="assets/bench-connect-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-transfer-dark.svg">
-  <img alt="File transfer, Mbit/s, higher is better: scp 66.2 / 10.4 / 53 / 53, qsh cp over QUIC 85.2 / 16.3 / 70 / 107, over TCP 79.2 / 14.1 / 107 / 94 (upload RTT 50 ms, upload RTT 100 ms with 1% loss, upload and download over the internet)." src="assets/bench-transfer-light.svg">
+  <img alt="File transfer, Mbit/s, higher is better: scp 66.2 / 10.8 / 53 / 53, qsh cp over QUIC 84.2 / 16.2 / 70 / 107, over TCP 83.8 / 13.9 / 107 / 94 (upload RTT 50 ms, upload RTT 100 ms with 1% loss, upload and download over the internet)." src="assets/bench-transfer-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-memory-dark.svg">
-  <img alt="Memory, RSS in MB, lower is better: OpenSSH 8.6 / 23 / 11-13 / 11, qsh 7.5 / 3-5 / 9 / 17 (server idle, server per session, client in a session, client sending 1 GiB)." src="assets/bench-memory-light.svg">
+  <img alt="Memory, RSS in MB, lower is better: OpenSSH 8.6 / 23 / 11-13 / 11, qsh 10.1 / 3-4 / 12 / 17 (server idle, server per session, client in a session, client sending 1 GiB)." src="assets/bench-memory-light.svg">
 </picture>
 
 <details>
@@ -697,17 +697,17 @@ Compared with OpenSSH 10 (`ssh`/`scp` with default settings). The network is emu
 
 | Network | ssh | qsh (QUIC) | qsh (TCP fallback) |
 |---|---:|---:|---:|
-| loopback, no delay | 87 ms | 37 ms | 15 ms |
-| RTT 50 ms, 100 Mbit/s | 631 ms | **188 ms** | 217 ms |
-| RTT 100 ms, 1% loss, 20 Mbit/s | 1183 ms (worst 1750) | **343 ms** (worst 345) | 420 ms (worst 1551) |
+| loopback, no delay | 86 ms | 42 ms | 19 ms |
+| RTT 50 ms, 100 Mbit/s | 643 ms | **201 ms** | 229 ms |
+| RTT 100 ms, 1% loss, 20 Mbit/s | 1199 ms (worst 1538) | **354 ms** (worst 356) | 432 ms (worst 1465) |
 
 **File upload** (`scp` vs `qsh cp`, median of 3 runs):
 
 | Network | Size | scp | qsh (QUIC) | qsh (TCP fallback) |
 |---|---:|---:|---:|---:|
-| loopback, no delay | 200 MiB | 5.8 Gbit/s | 5.2 Gbit/s | 16.8 Gbit/s |
-| RTT 50 ms, 100 Mbit/s | 50 MiB | 66.2 Mbit/s | **85.2 Mbit/s** | 79.2 Mbit/s |
-| RTT 100 ms, 1% loss, 20 Mbit/s | 10 MiB | 10.4 Mbit/s | **16.3 Mbit/s** | 14.1 Mbit/s |
+| loopback, no delay | 200 MiB | 4.9 Gbit/s | 4.8 Gbit/s | 12.5 Gbit/s |
+| RTT 50 ms, 100 Mbit/s | 50 MiB | 66.2 Mbit/s | **84.2 Mbit/s** | 83.8 Mbit/s |
+| RTT 100 ms, 1% loss, 20 Mbit/s | 10 MiB | 10.8 Mbit/s | **16.2 Mbit/s** | 13.9 Mbit/s |
 
 **Real server over the internet** (median of 15 runs; transfers: 20 MiB, median of 3):
 
@@ -721,9 +721,9 @@ Compared with OpenSSH 10 (`ssh`/`scp` with default settings). The network is emu
 
 | | ssh / sshd | qsh / qshd |
 |---|---:|---:|
-| Server, idle | 8.6 MB | 7.5 MB |
-| Server, extra per session | +23 MB | +3–5 MB |
-| Client during a session | 11–13 MB | 9 MB |
+| Server, idle | 8.6 MB | 10.1 MB |
+| Server, extra per session | +23 MB | +3–4 MB |
+| Client during a session | 11–13 MB | 12 MB |
 | Client, peak while sending 1 GiB | 11 MB | 17 MB |
 
 sshd starts separate processes for each connection; qshd serves all sessions in one process. The per-session figures include the remote command itself (about 1–2 MB).
@@ -733,7 +733,7 @@ sshd starts separate processes for each connection; qshd serves all sessions in 
 Takeaways:
 
 - **Connecting** is 3–3.4× faster than ssh on any link with noticeable latency. QUIC combines the transport and TLS handshakes into 1 RTT, while ssh spends several RTTs on version exchange, key exchange and authentication.
-- **Under packet loss**, QUIC with BBR uses almost the whole link (16.3 of 20 Mbit/s), while scp gets about half.
+- **Under packet loss**, QUIC with BBR uses almost the whole link (16.2 of 20 Mbit/s), while scp gets about half.
 - **On loopback**, QUIC is CPU-bound (encryption and UDP in userspace), so TCP is faster there. On real links the network, not the CPU, is the bottleneck.
 
 To reproduce (needs only util-linux, iproute2 and OpenSSH; no root):
@@ -755,7 +755,7 @@ python3 bench/charts.py   # redraw the charts in assets/ (the numbers are in cha
 - **Resource limits:** handshake and hello timeouts, a limit on unauthenticated connections in total and per IP (like MaxStartups), connection and stream limits, 60 s idle timeout (on the TCP fallback, TCP keepalive, and a minute's limit on unacknowledged data). Before login a connection may open few streams and the server buffers at most about 1 MiB for it. User lookups and key files are read off the threads that drive the network, and helpers never hold a pipe that qshd reads locked.
 - **No inherited descriptors:** like sshd's `closefrom`, a user's program gets nothing from qshd but stdin, stdout and stderr (no other session's terminal, even for a moment).
 - **Directory copy** (`cp -r`) unpacks only regular files and directories. Absolute paths, `..`, links and device files are refused, and setuid/setgid bits are dropped, so a malicious server cannot write outside the target directory. Long-name and PAX headers over 64 KiB are refused before they are read, so it cannot fill the client's memory either.
-- **Port forwarding** in system mode connects and listens (`-R`) as the user, not as root, so firewall rules based on uid and the kernel's limits on ports apply. Accounts whose expiry date has passed (`chage -E`, `usermod -e`) are refused. As with sshd on most Linux systems (with PAM), a locked password (`passwd -l`, `usermod -L`) does not stop logins with a key: many accounts that log in only with keys have no password set either. To shut an account out, use `usermod --expiredate 1 NAME` or `deny_users`. With `use_pam = false`, `/etc/nologin` keeps everyone but root out and its text is shown, as in sshd.
+- **Port forwarding** in system mode connects and listens (`-R`) as the user, not as root, so firewall rules based on uid and the kernel's limits on ports apply. Accounts whose expiry date has passed (`chage -E`, `usermod -e`) are refused. With `use_pam = false` (the default and static builds), accounts locked in `/etc/shadow` (`!`, `*`, `*LK*`, e.g. `passwd -l` or `usermod -L`) are refused for key logins too, matching OpenSSH with `UsePAM no`; with `use_pam = true`, PAM (`pam_acct_mgmt`) governs account status. With `use_pam = false`, `/etc/nologin` keeps everyone but root out and its text is shown, as in sshd.
 - **Disconnects:** a command without a terminal is stopped when its client goes away: its whole process group gets SIGHUP, then SIGKILL after 2 s. Unlike ssh, it does not keep running unattended. A terminal session is kept for `session_timeout` so the client can resume it; only a client of the same user that holds the session's 128-bit token can do that. On SIGINT/SIGTERM/SIGHUP the client ends the session and closes the connection cleanly.
 - **Memory safety:** qsh and qshd contain no `unsafe` code (`#![forbid(unsafe_code)]`). As root, qshd switches users in a small helper process (`qshd internal-become`) that sets the groups, group and user and then runs the user's program.
 - **Agent forwarding** uses a socket in a fresh private directory owned by the user. Connections from other users are refused (checked with `SO_PEERCRED`). The socket is removed when the client disconnects.

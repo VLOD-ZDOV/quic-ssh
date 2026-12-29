@@ -95,11 +95,46 @@ fn parse_time(t: &str) -> Option<Duration> {
     (total > 0).then(|| Duration::from_secs(total))
 }
 
-/// `%C`: a short hash of the connection, so socket names stay short and
-/// carry no host names.
+/// Distinguishing endpoint parameters for `%C` (`ControlPath`) and
+/// `RestoreSession` claim files, so distinct targets sharing `(host, port, user)`
+/// never collide on a master socket or leak a resume token.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Endpoint<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub user: &'a str,
+    pub key_alias: Option<&'a str>,
+    pub proxy_jump: Option<&'a str>,
+    pub proxy_command: Option<&'a str>,
+    pub https_path: Option<&'a str>,
+}
+
+/// `%C`: a 128-bit hash of the connection endpoint, including local hostname,
+/// `HostKeyAlias`, `ProxyJump`, `ProxyCommand`, and `HTTPSPath`.
+pub fn connection_hash_for(ep: Endpoint<'_>) -> String {
+    let mut h = Sha256::new();
+    let local_host = crate::platform::hostname();
+    let port_str = ep.port.to_string();
+    for part in [
+        local_host.as_str(),
+        ep.host,
+        port_str.as_str(),
+        ep.user,
+        ep.key_alias.unwrap_or(""),
+        ep.proxy_jump.unwrap_or(""),
+        ep.proxy_command.unwrap_or(""),
+        ep.https_path.unwrap_or(""),
+    ] {
+        h.update((part.len() as u32).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let digest = h.finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `%C` shorthand when no proxy/alias/HTTPS path applies.
 pub fn connection_hash(host: &str, port: u16, user: &str) -> String {
-    let digest = Sha256::digest(format!("{host}\0{port}\0{user}").as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    connection_hash_for(Endpoint { host, port, user, ..Default::default() })
 }
 
 /// The default socket directory, `~/.config/qsh/ctl`.
@@ -113,7 +148,7 @@ pub fn default_dir(home: &Path) -> PathBuf {
 /// which speak another protocol.
 pub fn sharing([master, path, persist]: [Option<&str>; 3], home: &Path, host: &str, port: u16, user: &str, local_user: &str) -> anyhow::Result<Sharing> {
     sharing_with([master, path, persist], &super::config::PathTokens {
-        home, host, alias: host, port, user, local: local_user, key_alias: None, jump: None,
+        home, host, alias: host, port, user, local: local_user, key_alias: None, jump: None, proxy_command: None, https_path: None,
     })
 }
 
@@ -166,11 +201,23 @@ mod tests {
         let auto = sharing([Some("auto"), None, None], home, "example.com", 4422, "bob", "me").unwrap();
         let p = auto.path.unwrap();
         assert!(p.starts_with("/h/.config/qsh/ctl"));
-        assert_eq!(p.file_name().unwrap().len(), 16);
+        assert_eq!(p.file_name().unwrap().len(), 32);
         let other = sharing([Some("auto"), None, None], home, "example.com", 4422, "alice", "me").unwrap();
         assert_ne!(other.path.unwrap(), p, "one master per user@host:port");
         let custom = sharing([None, Some("~/s/%r@%h:%p%%p"), None], home, "example.com", 22, "bob", "me").unwrap();
         assert_eq!(custom.path.unwrap(), Path::new("/h/s/bob@example.com:22%p"));
         assert_eq!(sharing([Some("yes"), Some("none"), None], home, "h", 1, "u", "me").unwrap().path, None);
+
+        // Distinct HTTPSPath / ProxyJump / ProxyCommand / HostKeyAlias must never share %C.
+        let base = Endpoint { host: "proxy.example", port: 443, user: "alice", ..Default::default() };
+        let h_dev = connection_hash_for(Endpoint { https_path: Some("/dev"), ..base });
+        let h_prod = connection_hash_for(Endpoint { https_path: Some("/prod"), ..base });
+        let h_jump = connection_hash_for(Endpoint { proxy_jump: Some("bastion1"), ..base });
+        let h_cmd = connection_hash_for(Endpoint { proxy_command: Some("nc %h %p"), ..base });
+        let h_alias = connection_hash_for(Endpoint { key_alias: Some("prod-alias"), ..base });
+        assert_eq!(h_dev.len(), 32);
+        for pair in [(&h_dev, &h_prod), (&h_dev, &h_jump), (&h_dev, &h_cmd), (&h_dev, &h_alias), (&h_jump, &h_cmd)] {
+            assert_ne!(pair.0, pair.1);
+        }
     }
 }

@@ -80,6 +80,29 @@ pub fn shadow_hash(name: &str) -> Option<String> {
     text.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.first() == Some(&name)).and_then(|f| f.get(1).map(|h| h.to_string()))
 }
 
+#[cfg(target_os = "linux")]
+fn shadow_locked(shadow: &str, name: &str) -> bool {
+    shadow
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&name))
+        .and_then(|f| f.get(1).copied())
+        .is_some_and(|h| h.starts_with('!') || h == "*" || h.starts_with("*LK*"))
+}
+
+/// Whether `name` is locked in `/etc/shadow` (`!`, `*`, `*LK*`), checked when
+/// `use_pam = false` so locked accounts cannot still log in with SSH keys.
+#[cfg(target_os = "linux")]
+pub fn account_locked(name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string("/etc/shadow") else { return false };
+    shadow_locked(&text, name)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn account_locked(_name: &str) -> bool {
+    false
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn shadow_hash(_name: &str) -> Option<String> {
     None
@@ -446,8 +469,12 @@ impl User {
     /// travel in the environment, so the shell never parses client input.
     pub fn shell_helper(&self, args: &[&str]) -> Result<tokio::process::Command> {
         // Confined: `internal-become` runs the helper itself inside the
-        // chroot (where neither the shell nor qshd's binary may exist).
+        // chroot (where neither the shell nor qshd's binary may exist), so
+        // enforce the login-shell restriction explicitly here.
         if self.chroot.is_some() {
+            if !self.has_login_shell() {
+                bail!("file transfers are not allowed for this account (its shell is not a login shell)");
+            }
             return self.confined_helper(args);
         }
         if NO_PROGRAMS {

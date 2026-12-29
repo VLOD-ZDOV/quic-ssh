@@ -11,11 +11,22 @@ use super::users::User;
 use crate::authkeys::{self, AuthorizedKey, Grant, Login, Offered};
 use crate::config::{ServerConfig, Totp};
 use crate::keys::{key_allowed, qsh_dir, read_strict, open_strict_private, PublicKey};
-use crate::proto::{auth_data, read_msg, write_msg, Auth, Reply};
+use crate::proto::{auth_data, read_msg_capped, write_msg, Auth, Reply};
 use crate::transport::{RecvHalf, SendHalf};
 
 /// Keys a client may ask about before giving up (agents can hold many).
 const MAX_QUERIES: u32 = 32;
+/// Pre-auth frame caps so an unauthenticated peer cannot buffer 1 MiB per frame.
+const AUTH_KEY_MAX: usize = 32 * 1024;
+const AUTH_PASSWORD_MAX: usize = 4096;
+const AUTH_TOTP_MAX: usize = 256;
+
+fn peer_label(ip: Option<std::net::IpAddr>) -> String {
+    match ip {
+        Some(ip) => ip.to_string(),
+        None => "http-proxy".into(),
+    }
+}
 
 /// The user's authorized_keys entries (`~/.config/qsh/authorized_keys` if
 /// `use_qsh_authorized_keys`, and `authorized_keys_file` if
@@ -164,11 +175,11 @@ pub async fn key_auth(send: &mut SendHalf, recv: &mut RecvHalf, checker: &Checke
     write_msg(send, &Reply::AuthKey).await?;
     let (mut queries, mut failures) = (0u32, 0u32);
     loop {
-        match read_msg::<_, Auth>(recv).await? {
+        match read_msg_capped::<_, Auth>(recv, AUTH_KEY_MAX).await? {
             Auth::Query { key } => {
                 queries += 1;
                 if queries > MAX_QUERIES {
-                    warn!("{}: {:?} offered more than {MAX_QUERIES} keys; giving up", checker.login.ip, checker.login.user);
+                    warn!("{}: {:?} offered more than {MAX_QUERIES} keys; giving up", peer_label(checker.login.ip), checker.login.user);
                     return Ok(None);
                 }
                 let ok = match Offered::from_bytes(&key) {
@@ -180,7 +191,7 @@ pub async fn key_auth(send: &mut SendHalf, recv: &mut RecvHalf, checker: &Checke
             Auth::PublicKey { key, signature } => match checker.verify(&key, &signature).await {
                 Ok((grant, offered)) => return Ok(Some((grant, offered.describe()))),
                 Err(reason) => {
-                    warn!("{}: {:?} rejected: {reason}", checker.login.ip, checker.login.user);
+                    warn!("{}: {:?} rejected: {reason}", peer_label(checker.login.ip), checker.login.user);
                     *failed = true;
                     failures += 1;
                     if failures >= max_tries {
@@ -274,7 +285,7 @@ pub async fn password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: Optio
     };
     for _ in 0..PASSWORD_TRIES {
         write_msg(send, &Reply::Password).await?;
-        let password = match read_msg::<_, Auth>(recv).await? {
+        let password = match read_msg_capped::<_, Auth>(recv, AUTH_PASSWORD_MAX).await? {
             Auth::Response(p) => zeroize::Zeroizing::new(p),
             Auth::Done => return Ok(false),
             _ => bail!("unexpected message while asking for a password"),
@@ -291,7 +302,7 @@ pub async fn password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: Optio
         if ok {
             return Ok(true);
         }
-        warn!("{}: wrong password for {:?}", login.ip, login.user);
+        warn!("{}: wrong password for {:?}", peer_label(login.ip), login.user);
         // Like a wrong one-time code: guessing takes time on every connection.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -328,7 +339,9 @@ pub async fn pam_password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: O
     let gave_up = Arc::new(AtomicBool::new(false));
     let known = user.is_some();
     let name = user.map(|u| u.name.clone()).unwrap_or_else(|| "NOUSER".into());
-    let (service, rhost) = (cfg.pam_service.clone(), login.ip.to_string());
+    let service = cfg.pam_service.clone();
+    let rhost = login.ip.map(|ip| ip.to_string()).unwrap_or_default();
+    let peer = peer_label(login.ip);
     let flags = if cfg.permit_empty_passwords { 0 } else { PAM_DISALLOW_NULL_AUTHTOK };
     let stopped = gave_up.clone();
     let name_for_log = name.clone();
@@ -355,13 +368,15 @@ pub async fn pam_password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: O
             }
         });
         let mut pam = Pam::start(&service, &name, conv)?;
-        pam.set_rhost(&rhost)?;
+        if !rhost.is_empty() {
+            pam.set_rhost(&rhost)?;
+        }
         pam.set_tty("ssh")?;
         for _ in 0..PASSWORD_TRIES {
             match pam.authenticate(flags) {
                 // A module may have changed the user: then this is not their login.
                 Ok(()) if known && pam.user().as_deref() != Some(name.as_str()) => {
-                    warn!("{rhost}: PAM authenticated {:?} instead of {name:?}; refused", pam.user());
+                    warn!("{peer}: PAM authenticated {:?} instead of {name:?}; refused", pam.user());
                     return Ok(false);
                 }
                 Ok(()) if known => {
@@ -369,17 +384,17 @@ pub async fn pam_password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: O
                         Ok(()) => true,
                         // It cannot be changed here; keys still work.
                         Err(e) if e.code == PAM_NEW_AUTHTOK_REQD => {
-                            warn!("{rhost}: the password of {name:?} has expired");
+                            warn!("{peer}: the password of {name:?} has expired");
                             false
                         }
                         Err(e) => {
-                            warn!("{rhost}: PAM account check refused {name:?}: {e}");
+                            warn!("{peer}: PAM account check refused {name:?}: {e}");
                             false
                         }
                     });
                 }
-                Ok(()) => warn!("{rhost}: PAM accepted the wrong answer for {name:?}"),
-                Err(e) => warn!("{rhost}: PAM authentication of {name:?} failed: {e}"),
+                Ok(()) => warn!("{peer}: PAM accepted the wrong answer for {name:?}"),
+                Err(e) => warn!("{peer}: PAM authentication of {name:?} failed: {e}"),
             }
             if stopped.load(Ordering::Relaxed) {
                 break;
@@ -391,7 +406,7 @@ pub async fn pam_password_auth(send: &mut SendHalf, recv: &mut RecvHalf, user: O
     while let Some(Ask { text, echo, answer }) = rx.recv().await {
         let reply = if !echo && text.to_lowercase().contains("password") { Reply::Password } else { Reply::Prompt { text, echo } };
         write_msg(send, &reply).await?;
-        match read_msg::<_, Auth>(recv).await? {
+        match read_msg_capped::<_, Auth>(recv, AUTH_PASSWORD_MAX).await? {
             Auth::Response(p) => {
                 let _ = answer.send(Some(zeroize::Zeroizing::new(p)));
             }
@@ -566,7 +581,7 @@ pub async fn second_factor(
         let starting = now() / crate::totp::STEP <= used.lock().unwrap().floor;
         let text = if starting { "One-time code (qshd has just started: wait for the next code): " } else { "One-time code: " };
         write_msg(send, &Reply::Prompt { text: text.into(), echo: false }).await?;
-        let answer = match read_msg::<_, Auth>(recv).await? {
+        let answer = match read_msg_capped::<_, Auth>(recv, AUTH_TOTP_MAX).await? {
             Auth::Response(a) => a,
             Auth::Done => break,
             _ => bail!("unexpected message while asking for a one-time code"),

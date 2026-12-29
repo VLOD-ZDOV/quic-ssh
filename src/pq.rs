@@ -28,20 +28,50 @@ fn random<const N: usize>() -> Zeroizing<[u8; N]> {
     bytes
 }
 
-/// ML-KEM keeps its matrices on the stack, more than is left of a 1 MiB
-/// main thread (Windows) deep inside a handshake: it runs on a thread of
-/// its own. A handshake has two or three of these, a fraction of a
-/// millisecond each.
-fn on_own_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, Error> {
-    const STACK: usize = 4 << 20;
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new()
-            .name("ml-kem".into())
-            .stack_size(STACK)
-            .spawn_scoped(scope, work)
-            .map_err(|e| Error::General(format!("no thread for the key exchange: {e}")))?;
-        thread.join().map_err(|_| Error::General("the key exchange failed".into()))
-    })
+/// ML-KEM keeps its matrices on the stack, which can overflow a 1 MiB main
+/// thread (Windows) or musl's 128 KiB default thread stack. On glibc/BSD/macOS
+/// Tokio workers have >= 2 MiB stacks so we run directly without spawning an OS
+/// thread inside quinn's endpoint lock; on Windows and musl we dispatch to a
+/// small fixed pool of reusable 4 MiB worker threads.
+fn on_own_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    #[cfg(not(any(windows, target_env = "musl")))]
+    {
+        Ok(work())
+    }
+    #[cfg(any(windows, target_env = "musl"))]
+    {
+        use std::sync::{mpsc, Arc, Mutex, OnceLock};
+        type Job = Box<dyn FnOnce() + Send + 'static>;
+        static POOL: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+        let tx = POOL.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let rx = Arc::new(Mutex::new(rx));
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            for i in 0..workers {
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("ml-kem-{i}"))
+                    .stack_size(4 << 20)
+                    .spawn(move || loop {
+                        let job = match rx.lock() {
+                            Ok(guard) => guard.recv(),
+                            Err(_) => break,
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => break,
+                        }
+                    });
+            }
+            tx
+        });
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        tx.send(Box::new(move || {
+            let _ = done_tx.send(work());
+        }))
+        .map_err(|_| Error::General("the key exchange pool stopped".into()))?;
+        done_rx.recv().map_err(|_| Error::General("the key exchange failed".into()))
+    }
 }
 
 const INVALID_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
@@ -72,7 +102,7 @@ impl SupportedKxGroup for Hybrid {
         let (key, classical_share) = client_share.split_at(ENCAPSULATION_KEY_LEN);
         let key = MlKem768PublicKey::try_from(key).map_err(|_| INVALID_SHARE)?;
         // With FIPS 203's check of an encapsulation key received from someone else.
-        let (ciphertext, post_quantum) = on_own_stack(|| {
+        let (ciphertext, post_quantum) = on_own_stack(move || {
             mlkem768::validate_public_key(&key).then(|| {
                 let (ciphertext, secret) = mlkem768::encapsulate(&key, *random());
                 (ciphertext, Zeroizing::new(secret))
@@ -113,8 +143,8 @@ impl ActiveKeyExchange for Active {
         }
         let (ciphertext, classical_share) = server_share.split_at(CIPHERTEXT_LEN);
         let ciphertext = MlKem768Ciphertext::try_from(ciphertext).map_err(|_| INVALID_SHARE)?;
-        let key = self.post_quantum.private_key();
-        let post_quantum = on_own_stack(|| Zeroizing::new(mlkem768::decapsulate(key, &ciphertext)))?;
+        let pq_pair = self.post_quantum;
+        let post_quantum = on_own_stack(move || Zeroizing::new(mlkem768::decapsulate(pq_pair.private_key(), &ciphertext)))?;
         let classical = self.classical.complete(classical_share)?;
         Ok(combine(&post_quantum[..], classical.secret_bytes()))
     }

@@ -288,12 +288,16 @@ pub struct Grant {
     pub require_presence: bool,
     /// For security keys: the signature must have the user-verified flag.
     pub require_verified: bool,
+    /// True if authorization depended on a `from=` or `source-address` IP check
+    /// (QUIC connection migration must not silently change the peer IP).
+    pub ip_restricted: bool,
 }
 
 /// Who is logging in from where, and when.
 pub struct Login<'a> {
     pub user: &'a str,
-    pub ip: IpAddr,
+    /// Verified client IP, or `None` when behind an HTTP reverse proxy (`http_path`).
+    pub ip: Option<IpAddr>,
     pub now: u64,
     /// `authorized_principals_file`: the principals that certificates from
     /// `trusted_user_ca_keys` must name instead of the user name.
@@ -346,8 +350,10 @@ fn entry_usable(e: &AuthorizedKey, login: &Login) -> Result<(), String> {
         return Err("key has expired (expiry-time)".into());
     }
     if let Some(from) = &e.from {
-        if !address_allowed(from, login.ip) {
-            return Err(format!("{} is not allowed by from=\"{from}\"", login.ip));
+        match login.ip {
+            Some(ip) if address_allowed(from, ip) => {}
+            Some(ip) => return Err(format!("{ip} is not allowed by from=\"{from}\"")),
+            None => return Err(format!("client IP is hidden by http_path; refused by from=\"{from}\"")),
         }
     }
     Ok(())
@@ -367,6 +373,7 @@ pub fn check(offered: &Offered, entries: &[AuthorizedKey], trusted_cas: &[KeyDat
                             restrictions: e.restrictions.clone(),
                             require_presence: is_security_key(key) && !e.no_touch_required,
                             require_verified: e.verify_required,
+                            ip_restricted: e.from.is_some(),
                         });
                     }
                     Err(r) => reason = r,
@@ -408,6 +415,7 @@ fn check_cert(cert: &crate::keys::Cert, entries: &[AuthorizedKey], trusted_cas: 
                                 restrictions: line.entry.restrictions.clone(),
                                 require_presence: false,
                                 require_verified: line.entry.verify_required,
+                                ip_restricted: line.entry.from.is_some(),
                             });
                             line_allows_no_touch = line.entry.no_touch_required;
                             break;
@@ -435,7 +443,12 @@ fn check_cert(cert: &crate::keys::Cert, entries: &[AuthorizedKey], trusted_cas: 
                 reason = format!("certificate principals {principals:?} not allowed for {}", login.user);
                 continue;
             }
-            grant = Some(Grant { restrictions: e.restrictions.clone(), require_presence: false, require_verified: e.verify_required });
+            grant = Some(Grant {
+                restrictions: e.restrictions.clone(),
+                require_presence: false,
+                require_verified: e.verify_required,
+                ip_restricted: e.from.is_some(),
+            });
             line_allows_no_touch = e.no_touch_required;
             break;
         }
@@ -455,8 +468,12 @@ fn check_cert(cert: &crate::keys::Cert, entries: &[AuthorizedKey], trusted_cas: 
                 _ => r.command = Some(value.clone()),
             },
             "source-address" => {
-                if !source_address_allowed(value, login.ip) {
-                    return Err(format!("{} is not allowed by the certificate's source-address", login.ip));
+                match login.ip {
+                    Some(ip) if source_address_allowed(value, ip) => {
+                        grant.ip_restricted = true;
+                    }
+                    Some(ip) => return Err(format!("{ip} is not allowed by the certificate's source-address")),
+                    None => return Err("client IP is hidden by http_path; refused by the certificate's source-address".into()),
                 }
             }
             "verify-required" => grant.require_verified = true,
@@ -539,9 +556,12 @@ mod tests {
     #[test]
     fn from_and_expiry() {
         let e = parse_line(&format!("from=\"192.0.2.*\",expiry-time=\"20300101Z\" {KEY}")).unwrap().unwrap();
-        let login = |ip: &str, now| Login { user: "u", ip: ip.parse().unwrap(), now, principals: None };
+        let login = |ip: &str, now| Login { user: "u", ip: Some(ip.parse().unwrap()), now, principals: None };
         let offered = Offered::Key(e.key.clone());
-        assert!(check(&offered, std::slice::from_ref(&e), &[], &login("192.0.2.5", 1_800_000_000)).is_ok());
+        let grant = check(&offered, std::slice::from_ref(&e), &[], &login("192.0.2.5", 1_800_000_000)).unwrap();
+        assert!(grant.ip_restricted);
+        let untrusted = Login { user: "u", ip: None, now: 1_800_000_000, principals: None };
+        assert!(check(&offered, std::slice::from_ref(&e), &[], &untrusted).is_err(), "http_path must fail closed on from=");
         assert!(check(&offered, std::slice::from_ref(&e), &[], &login("198.51.100.5", 1_800_000_000)).is_err());
         assert!(check(&offered, std::slice::from_ref(&e), &[], &login("192.0.2.5", 1_900_000_000)).is_err(), "expired");
         assert_eq!(parse_expiry("20300101Z").unwrap(), 1_893_456_000);

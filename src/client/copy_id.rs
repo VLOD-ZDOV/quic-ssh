@@ -61,7 +61,7 @@ fn parse(out: &str) -> Result<Found> {
 }
 
 pub async fn run(target: &Target, opts: &ConnectOptions) -> Result<()> {
-    let id = super::find_identity(&opts.identities, &target.identity_files, true, target.batch_mode)?
+    let id = super::find_identity(&opts.identities, &target.identity_files, target.identities_only, true, target.batch_mode)?
         .context("no Ed25519 key to copy (qsh uses Ed25519 keys)")?;
     let line = id.public().to_openssh("qsh-copy-id");
     let data = line.split_whitespace().nth(1).context("bad public key")?;

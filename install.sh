@@ -234,9 +234,42 @@ fi
 tar xzf "$tmp/$name.tar.gz" -C "$tmp"
 dist=$tmp/$name
 
-files=$dist/qsh
-[ "$what" = server ] && files="$files $dist/qshd"
+# True iff $1 and every parent up to / is a root-owned directory not writable by
+# group or others (022), so a root service cannot be tricked into running a
+# binary a non-root user can swap or rename.
+dir_root_safe() {
+    d=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+    while :; do
+        if [ "$plat" = macos ]; then
+            info=$(stat -f '%u %Lp' "$d" 2>/dev/null) || return 1
+        else
+            info=$(stat -c '%u %a' "$d" 2>/dev/null) || return 1
+        fi
+        owner=${info%% *}
+        mode=${info##* }
+        [ "$owner" = 0 ] || return 1
+        # Check group/other write bits (022) in octal mode.
+        [ $(( (0$mode) & 022 )) -eq 0 ] || return 1
+        [ "$d" = / ] && return 0
+        d=$(dirname "$d")
+    done
+}
+
+# Nearest existing ancestor of a path (to decide whether creating $bin needs root).
+nearest_dir() {
+    d=$1
+    while [ ! -e "$d" ]; do
+        parent=$(dirname "$d")
+        [ "$parent" = "$d" ] && break
+        d=$parent
+    done
+    printf '%s\n' "$d"
+}
+
 if [ -d "$bin" ] && [ -w "$bin" ]; then
+    sudo_bin=
+elif [ ! -e "$bin" ] && [ -w "$(nearest_dir "$bin")" ]; then
+    mkdir -p "$bin"
     sudo_bin=
 elif [ "$root" = none ]; then
     mkdir -p "$bin"
@@ -245,13 +278,25 @@ else
     sudo_bin=$root
     $sudo_bin mkdir -p "$bin"
 fi
-# shellcheck disable=SC2086
-$sudo_bin install -m755 $files "$bin/"
+if [ "$what" = server ]; then
+    $sudo_bin install -m755 "$dist/qsh" "$dist/qshd" "$bin/"
+else
+    $sudo_bin install -m755 "$dist/qsh" "$bin/"
+fi
 if [ "$what" = server ]; then say "Installed qsh and qshd to $bin"; else say "Installed qsh to $bin"; fi
 
-qshd=$bin/qshd
-# A root service must not run a binary that a user can replace.
-if [ "$(id -u)" = 0 ] || [ -n "$sudo_bin" ]; then sys=yes; else sys=no; fi
+qshd=$(cd "$bin" && pwd -P)/qshd
+case $qshd in
+    *"
+"*) die "install path cannot contain a newline" ;;
+esac
+# A root service must only run a binary whose entire parent chain is root-owned
+# and non-writable by others (prevents LPE via QSH_BIN_DIR=$HOME/bin).
+if ([ "$(id -u)" = 0 ] || [ -n "$sudo_bin" ]) && dir_root_safe "$bin"; then
+    sys=yes
+else
+    sys=no
+fi
 # Units from before KillMode=process: a restart would end tmux and other
 # jobs started from qsh sessions, which sshd keeps.
 keep_jobs() { # unit drop-in-dir [root]
@@ -270,7 +315,8 @@ put_unit() { # src dest [root]
         say "Keeping the existing $2"
         keep_jobs "$2" "$2.d" "${3:-}" || true
     else
-        sed "s|/usr/local/bin/qshd|$qshd|g" "$1" >"$tmp/unit"
+        esc_qshd=$(printf '%s' "$qshd" | sed 's/[\\&|]/\\&/g')
+        sed "s|/usr/local/bin/qshd|$esc_qshd|g" "$1" >"$tmp/unit"
         ${3:-} mkdir -p "$(dirname "$2")"
         ${3:-} cp "$tmp/unit" "$2"
         say "Wrote $2"

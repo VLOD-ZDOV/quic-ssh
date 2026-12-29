@@ -43,7 +43,6 @@ const SPEED_SECONDS: Duration = Duration::from_secs(5);
 const GAUGE_MAX_MBPS: f64 = 1000.0;
 const TRANSPORTS: [&str; 3] = ["auto", "quic", "tcp"];
 const HTTPS_MODES: [&str; 3] = ["auto", "stream-one", "packet-up"];
-const INSTALL_URL: &str = "https://github.com/VLOD-ZDOV/quic-ssh/releases/latest/download/install.sh";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Probe {
@@ -1515,7 +1514,7 @@ fn active_session_tag(h: &Host) -> Option<&'static str> {
         return Some("⚡live");
     }
     if let Ok(home) = home_dir() {
-        let key = super::control::connection_hash(&t.host, t.port, &t.user);
+        let key = t.connection_hash();
         let dir = crate::keys::qsh_dir(&home).join("sessions");
         if std::fs::read_dir(dir).ok().is_some_and(|entries| {
             entries.flatten().any(|e| {
@@ -1685,6 +1684,9 @@ async fn probe(target: Target, id: Arc<Identity>) -> (Probe, Option<KeyState>) {
     }
     if target.https_path.is_some() {
         return (Probe::Unchecked("reached through HTTPS"), None);
+    }
+    if target.proxy_command.is_some() {
+        return (Probe::Unchecked("reached through ProxyCommand"), None);
     }
     if target.proxy_jump.is_some() {
         return (Probe::Unchecked("reached through a jump host"), None);
@@ -1871,20 +1873,51 @@ fn split_host_port(alias: &str) -> (&str, Option<u16>) {
     (alias, None)
 }
 
-/// Shell-agnostic `ssh` arguments to install `qshd` on `alias`.
-/// Uses `sh -c '...'` with no backslashes or nested quotes so it works
+/// Shell-agnostic `ssh` arguments to install `qshd` using an Ed25519-verified
+/// release manifest: writes the verified `SHA256SUMS`, downloads `install.sh`
+/// for that signed release tag, checks its SHA-256 against the signed manifest
+/// before executing it, and passes `QSH_SUMS` + `QSH_VERSION` to `install.sh`.
+/// Uses `sh -c '...'` with no backslashes or nested single quotes so it works
 /// whether the remote user's login shell is bash, zsh, fish, dash, or csh.
-fn ssh_install_args(alias: &str) -> Vec<String> {
+fn ssh_install_args(alias: &str, target: Option<&Target>, manifest: &crate::release::VerifiedManifest) -> Vec<String> {
+    let url = format!("{}/download/{}/install.sh", crate::release::RELEASES_BASE, manifest.tag);
+    let sums_echo = manifest
+        .lines
+        .iter()
+        .map(|line| format!("echo \"{line}\""))
+        .collect::<Vec<_>>()
+        .join("; ");
     let cmd = format!(
-        "sh -c 'if command -v curl >/dev/null 2>&1; then curl -fsSL {INSTALL_URL} | sh -s -- --server --service --defaults; elif command -v wget >/dev/null 2>&1; then wget -qO- {INSTALL_URL} | sh -s -- --server --service --defaults; else echo qsh install needs curl or wget >&2; exit 1; fi'"
+        "sh -c 'set -e; d=$(mktemp -d); trap \"rm -rf $d\" EXIT; {{ {sums_echo}; }} > \"$d/SHA256SUMS\"; \
+         if command -v curl >/dev/null 2>&1; then curl -fsSL -o \"$d/install.sh\" {url}; \
+         elif command -v wget >/dev/null 2>&1; then wget -qO \"$d/install.sh\" {url}; \
+         else echo qsh install needs curl or wget >&2; exit 1; fi; \
+         if command -v sha256sum >/dev/null 2>&1; then set -- $(sha256sum \"$d/install.sh\"); \
+         else set -- $(shasum -a 256 \"$d/install.sh\"); fi; \
+         if [ \"$1\" != \"{sha}\" ]; then echo checksum mismatch for install.sh >&2; exit 1; fi; \
+         QSH_VERSION={tag} QSH_SUMS=\"$d/SHA256SUMS\" sh \"$d/install.sh\" --server --service --defaults'",
+        sha = manifest.install_sha256,
+        tag = manifest.tag,
     );
-    let (host, port) = split_host_port(alias);
     let mut args = vec!["-t".into()];
-    if let Some(p) = port {
-        args.push("-p".into());
-        args.push(p.to_string());
+    if let Some(t) = target {
+        for opt in &t.ssh_options {
+            args.push("-o".into());
+            args.push(opt.clone());
+        }
+        if let Some(p) = t.cli_port {
+            args.push("-p".into());
+            args.push(p.to_string());
+        }
+        args.extend(["--".into(), t.ssh_dest.clone(), cmd]);
+    } else {
+        let (host, port) = split_host_port(alias);
+        if let Some(p) = port {
+            args.push("-p".into());
+            args.push(p.to_string());
+        }
+        args.extend(["--".into(), host.to_string(), cmd]);
     }
-    args.extend(["--".into(), host.to_string(), cmd]);
     args
 }
 
@@ -2115,16 +2148,32 @@ pub async fn run(opts: ConnectOptions) -> Result<i32> {
             },
             Action::InstallQshd(alias) => {
                 leave();
-                eprintln!("Installing qshd on {alias} via SSH…");
-                let args = ssh_install_args(&alias);
-                let status = tokio::process::Command::new("ssh").args(&args).status().await;
+                eprintln!("Verifying latest signed qsh release…");
+                let verified = tokio::task::spawn_blocking(crate::release::fetch_verified_manifest).await;
+                let target = app.hosts.iter().find(|h| h.alias == alias).and_then(|h| h.target.clone())
+                    .or_else(|| Target::parse(&alias, None, true).ok());
+                let status_msg = match verified {
+                    Ok(Ok(manifest)) => match super::find_openssh("ssh") {
+                        Ok(ssh) => {
+                            eprintln!("Installing verified qshd {} on {alias} via SSH…", manifest.tag);
+                            let args = ssh_install_args(&alias, target.as_ref(), &manifest);
+                            match tokio::process::Command::new(ssh).args(&args).status().await {
+                                Ok(s) if s.success() => format!("qshd {} installed on {alias} — re-checking…", manifest.tag),
+                                Ok(s) => format!("install on {alias} failed ({s})"),
+                                Err(e) => format!("cannot run ssh: {e}"),
+                            }
+                        }
+                        Err(e) => format!("cannot find ssh: {e:#}"),
+                    },
+                    Ok(Err(e)) => {
+                        eprintln!("qsh: release verification failed: {e:#}");
+                        format!("install aborted: {e:#}")
+                    }
+                    Err(e) => format!("install aborted: {e}"),
+                };
                 wait_for_enter();
                 terminal = enter()?;
-                app.status = match status {
-                    Ok(s) if s.success() => format!("qshd installed on {alias} — re-checking…"),
-                    Ok(s) => format!("install on {alias} failed ({s})"),
-                    Err(e) => format!("cannot run ssh: {e}"),
-                };
+                app.status = status_msg;
                 start_probes(&mut app, Some(&alias), true, &tx, &probe_key);
             }
             Action::ForgetKey(alias) => {
@@ -2244,7 +2293,7 @@ pub async fn run(opts: ConnectOptions) -> Result<i32> {
                 let conn = super::connect(&target, &conn_opts).await;
                 if conn.is_err() {
                     if let Err(e) = &conn {
-                        eprintln!("qsh: {e:#}");
+                        eprintln!("qsh: {}", crate::proto::sanitize(&format!("{e:#}"), 256));
                     }
                     wait_for_enter();
                 }
@@ -2593,7 +2642,13 @@ mod tests {
 
     #[test]
     fn ssh_install_args_is_shell_agnostic() {
-        let args = ssh_install_args("prod");
+        let sha = "a".repeat(64);
+        let manifest = crate::release::VerifiedManifest {
+            tag: "v2.5.0".into(),
+            install_sha256: sha.clone(),
+            lines: vec![format!("{sha}  install.sh"), format!("{}  qsh-x86_64-linux.tar.gz", "b".repeat(64))],
+        };
+        let args = ssh_install_args("prod", None, &manifest);
         assert_eq!(&args[..3], ["-t", "--", "prod"]);
         let cmd = &args[3];
         assert!(cmd.starts_with("sh -c '") && cmd.ends_with('\''), "{cmd}");
@@ -2602,11 +2657,14 @@ mod tests {
         // single quotes break every shell: neither may appear inside the script.
         assert!(!inner.contains('\\') && !inner.contains('\''), "{inner}");
         assert!(inner.contains("--server --service --defaults"));
+        assert!(inner.contains(&sha));
+        assert!(inner.contains("QSH_SUMS="));
+        assert!(inner.contains("QSH_VERSION=v2.5.0"));
 
         // known_hosts alias with :port passes `-p` to ssh instead of host:port.
-        let with_port = ssh_install_args("192.0.2.5:2222");
+        let with_port = ssh_install_args("192.0.2.5:2222", None, &manifest);
         assert_eq!(&with_port[..5], ["-t", "-p", "2222", "--", "192.0.2.5"]);
-        let v6_port = ssh_install_args("[2001:db8::1]:2222");
+        let v6_port = ssh_install_args("[2001:db8::1]:2222", None, &manifest);
         assert_eq!(&v6_port[..5], ["-t", "-p", "2222", "--", "2001:db8::1"]);
     }
 

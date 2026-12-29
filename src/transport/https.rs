@@ -75,6 +75,11 @@ const MAX_PACKET_UP_CHUNK: usize = 64 * 1024;
 const MAX_PACKET_SESSIONS: usize = 128;
 /// Maximum concurrent `packet-up` POST chunk readers across all proxy connections.
 const MAX_PACKET_CHUNKS: usize = 128;
+/// Maximum concurrent `packet-up` POST chunk readers for a single session,
+/// preventing one unauthenticated session from starving all others.
+const MAX_SESSION_PACKET_CHUNKS: usize = PACKET_UP_WINDOW * 2;
+/// Maximum time a `packet-up` POST waits to enqueue a chunk into a full session channel.
+const PACKET_UP_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum time to wait for HTTP/2 or HTTP/3 send flow-control capacity before
 /// tearing down a stalled tunnel stream.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(30);
@@ -178,8 +183,61 @@ impl Drop for Driver {
     }
 }
 
+/// Server-side admission callback checked before replying `200 OK` on h2c.
+/// Receives `(proxy_ip, in_flight_handoff_count)` and returns whether the server
+/// has room under `max_connections` and `max_startups`.
+pub(crate) type AdmitFn = Arc<dyn Fn(std::net::IpAddr, usize) -> bool + Send + Sync>;
+
+/// Duplex stream wrapper that notifies its backing HTTP/2 pipe immediately when
+/// `qshd` drops the connection, so stalled flow-control sends do not linger.
+pub struct HttpStream {
+    inner: DuplexStream,
+    _closed: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncRead for HttpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for HttpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Per-session state for `packet-up`: upload channel + per-session chunk semaphore.
+#[derive(Clone)]
+struct PacketSession {
+    tx: mpsc::Sender<(u64, Bytes)>,
+    chunk_slots: Arc<tokio::sync::Semaphore>,
+}
+
 /// Server-side table of active `packet-up` sessions keyed by 32-hex session ID.
-type PacketSessions = Arc<StdMutex<HashMap<String, mpsc::Sender<(u64, Bytes)>>>>;
+type PacketSessions = Arc<StdMutex<HashMap<String, PacketSession>>>;
 
 /// Removes a `packet-up` session from [`PacketSessions`] when its `GET` stream ends.
 struct SessionGuard {
@@ -200,6 +258,7 @@ impl Drop for SessionGuard {
 pub(super) struct Backend {
     pub addr: SocketAddr,
     incoming: Mutex<mpsc::Receiver<Incoming>>,
+    admit: Arc<std::sync::RwLock<Option<AdmitFn>>>,
     _listener: Driver,
 }
 
@@ -220,10 +279,12 @@ impl Backend {
         let addr = listener.local_addr()?;
         let (tx, rx) = mpsc::channel(32);
         let sessions: PacketSessions = Arc::new(StdMutex::new(HashMap::new()));
+        let admit: Arc<std::sync::RwLock<Option<AdmitFn>>> = Arc::new(std::sync::RwLock::new(None));
         // One proxy connection can carry many independent logins. Bound the
         // HTTP work before handing each stream to qshd's normal admission limits.
         let slots = Arc::new(tokio::sync::Semaphore::new(64));
         let chunk_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PACKET_CHUNKS));
+        let admit_loop = admit.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok(permit) = slots.clone().acquire_owned().await else {
@@ -236,16 +297,17 @@ impl Backend {
                         continue;
                     }
                 };
-                let (path, tx, tls, sessions, chunk_slots) = (
+                let (path, tx, tls, sessions, chunk_slots, admit) = (
                     path.clone(),
                     tx.clone(),
                     tls.clone(),
                     sessions.clone(),
                     chunk_slots.clone(),
+                    admit_loop.clone(),
                 );
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = serve(socket, peer, &path, tls, tx, sessions, chunk_slots).await {
+                    if let Err(e) = serve(socket, peer, &path, tls, tx, sessions, chunk_slots, admit).await {
                         tracing::debug!("h2c proxy connection ended: {e:#}");
                     }
                 });
@@ -254,8 +316,13 @@ impl Backend {
         Ok(Self {
             addr,
             incoming: Mutex::new(rx),
+            admit,
             _listener: Driver(task),
         })
+    }
+
+    pub fn set_admit(&self, f: AdmitFn) {
+        *self.admit.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     pub async fn accept(&self) -> Result<Incoming> {
@@ -322,6 +389,7 @@ fn route<'a>(req: &'a Request<h2::RecvStream>, base: &str) -> Option<Route<'a>> 
 /// Supports both `stream-one` (`POST <path>`) and `packet-up`
 /// (`GET <path>/<id>` + `POST <path>/<id>/<seq>`). Unknown routes return `404`,
 /// oversized chunks return `413`, and saturated queues return `503`.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     socket: TcpStream,
     peer: SocketAddr,
@@ -330,6 +398,7 @@ async fn serve(
     tx: mpsc::Sender<Incoming>,
     sessions: PacketSessions,
     chunk_slots: Arc<tokio::sync::Semaphore>,
+    admit: Arc<std::sync::RwLock<Option<AdmitFn>>>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let local = socket.local_addr()?.ip();
@@ -358,6 +427,16 @@ async fn serve(
                 let _ = response.send_response(Response::builder().status(404).body(())?, true);
             }
             Some(Route::StreamOne(mime)) => {
+                let in_flight = tx.max_capacity() - tx.capacity();
+                let admitted = admit
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_none_or(|f| f(peer.ip(), in_flight));
+                if !admitted {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
+                    continue;
+                }
                 let Ok(slot) = tx.try_reserve() else {
                     let _ = response.send_response(Response::builder().status(503).body(())?, true);
                     continue;
@@ -370,17 +449,31 @@ async fn serve(
                 let Ok(send) = response.send_response(ok, false) else {
                     continue;
                 };
-                let stream = h2_pipe(send, req.into_body(), None);
+                let stream = h2_server_pipe(send, req.into_body());
                 // Do not accept a claimed source address from HTTP headers.
                 slot.send(Incoming::Http(stream, peer, tls.clone(), local));
             }
             Some(Route::PacketDown(id)) => {
                 let id = id.to_string();
+                let in_flight = tx.max_capacity() - tx.capacity();
+                let admitted = admit
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_none_or(|f| f(peer.ip(), in_flight));
+                if !admitted {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
+                    continue;
+                }
                 let Ok(slot) = tx.try_reserve() else {
                     let _ = response.send_response(Response::builder().status(503).body(())?, true);
                     continue;
                 };
                 let (up_tx, up_rx) = mpsc::channel::<(u64, Bytes)>(MAX_REORDER_CHUNKS);
+                let session = PacketSession {
+                    tx: up_tx,
+                    chunk_slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSION_PACKET_CHUNKS)),
+                };
                 let inserted = {
                     let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
                     if map.contains_key(&id) {
@@ -388,7 +481,7 @@ async fn serve(
                     } else if map.len() >= MAX_PACKET_SESSIONS {
                         Err(StatusCode::SERVICE_UNAVAILABLE)
                     } else {
-                        map.insert(id.clone(), up_tx);
+                        map.insert(id.clone(), session);
                         Ok(())
                     }
                 };
@@ -410,9 +503,13 @@ async fn serve(
                 slot.send(Incoming::Http(stream, peer, tls.clone(), local));
             }
             Some(Route::PacketUp(id, seq)) => {
-                let sender = sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
-                let Some(sender) = sender else {
+                let session = sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+                let Some(session) = session else {
                     let _ = response.send_response(Response::builder().status(404).body(())?, true);
+                    continue;
+                };
+                let Ok(session_permit) = session.chunk_slots.try_acquire_owned() else {
+                    let _ = response.send_response(Response::builder().status(503).body(())?, true);
                     continue;
                 };
                 let Ok(chunk_permit) = chunk_slots.clone().try_acquire_owned() else {
@@ -421,8 +518,8 @@ async fn serve(
                 };
                 let body = req.into_body();
                 tokio::spawn(async move {
-                    let _permit = chunk_permit;
-                    serve_packet_up_chunk(body, response, sender, seq, HANDSHAKE_TIMEOUT).await;
+                    let _permits = (session_permit, chunk_permit);
+                    serve_packet_up_chunk(body, response, session.tx, seq, HANDSHAKE_TIMEOUT).await;
                 });
             }
         }
@@ -430,9 +527,9 @@ async fn serve(
     Ok(())
 }
 
-/// Sends `data` on an HTTP/2 `SendStream` respecting flow control, bounded by
-/// `limit` per capacity wait so a peer with `INITIAL_WINDOW_SIZE = 0` cannot
-/// stall the task forever.
+/// Sends `data` on an HTTP/2 `SendStream` respecting flow control, bounded by a
+/// single total deadline `limit` so a peer dripping 1-byte `WINDOW_UPDATE`s
+/// cannot stall the task indefinitely.
 async fn send_h2_bytes(
     send: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
@@ -445,22 +542,22 @@ async fn send_h2_bytes(
         }
         return Ok(());
     }
-    while !data.is_empty() {
-        send.reserve_capacity(data.len());
-        let cap = tokio::time::timeout(
-            limit,
-            futures::future::poll_fn(|cx| send.poll_capacity(cx)),
-        )
-        .await
-        .context("HTTP/2 flow control stalled")?
-        .context("HTTP/2 closed")??;
-        if cap > 0 {
-            let piece = data.split_to(cap.min(data.len()));
-            let last = eof && data.is_empty();
-            send.send_data(piece, last)?;
+    tokio::time::timeout(limit, async {
+        while !data.is_empty() {
+            send.reserve_capacity(data.len());
+            let cap = futures::future::poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .context("HTTP/2 closed")??;
+            if cap > 0 {
+                let piece = data.split_to(cap.min(data.len()));
+                let last = eof && data.is_empty();
+                send.send_data(piece, last)?;
+            }
         }
-    }
-    Ok(())
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("HTTP/2 flow control stalled")?
 }
 
 /// Runs both directions of a bidirectional pipe; on clean EOF of one side,
@@ -509,8 +606,9 @@ async fn serve_packet_up_chunk(
         }
         Ok(())
     };
+    let enqueue_timeout = read_timeout.min(PACKET_UP_ENQUEUE_TIMEOUT);
     let status = match tokio::time::timeout(read_timeout, read_body).await {
-        Ok(Ok(())) => match tokio::time::timeout(read_timeout, sender.send((seq, buf.freeze()))).await {
+        Ok(Ok(())) => match tokio::time::timeout(enqueue_timeout, sender.send((seq, buf.freeze()))).await {
             Ok(Ok(())) => StatusCode::OK,
             Ok(Err(_)) => StatusCode::NOT_FOUND,
             Err(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -529,14 +627,15 @@ async fn serve_packet_up_chunk(
 }
 
 /// Bridges a `packet-up` session's `GET` download stream and ordered `POST`
-/// upload channel to a `tokio::io::DuplexStream` for the inner TLS + yamux layer.
+/// upload channel to an [`HttpStream`] for the inner TLS + yamux layer.
 fn packet_up_server_pipe(
     mut send: h2::SendStream<Bytes>,
     mut up_rx: mpsc::Receiver<(u64, Bytes)>,
     guard: SessionGuard,
     flow_timeout: Duration,
-) -> DuplexStream {
+) -> HttpStream {
     let (io, pipe) = tokio::io::duplex(BUFFER);
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let _guard = guard;
         let (mut reader, mut writer) = tokio::io::split(pipe);
@@ -590,11 +689,19 @@ fn packet_up_server_pipe(
             }
             Ok::<_, anyhow::Error>(())
         };
-        if let Err(e) = run_duplex_pipe(download, upload).await {
+        let pipe_fut = run_duplex_pipe(download, upload);
+        tokio::pin!(pipe_fut);
+        let res = tokio::select! {
+            r = &mut pipe_fut => r,
+            _ = closed_rx => tokio::time::timeout(DRAIN_TIMEOUT, &mut pipe_fut)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("packet-up peer closed while flow-blocked"))),
+        };
+        if let Err(e) = res {
             tracing::debug!("packet-up session ended: {e:#}");
         }
     });
-    io
+    HttpStream { inner: io, _closed: Some(closed_tx) }
 }
 
 /// Generates a random 128-bit lowercase hex session ID for `packet-up`.
@@ -682,6 +789,14 @@ fn check_response<T>(resp: &Response<T>) -> Result<()> {
     Ok(())
 }
 
+/// Server-side `stream-one` HTTP/2 pipe returning an [`HttpStream`] that
+/// cancels flow-blocked sends promptly when `qshd` drops the connection.
+fn h2_server_pipe(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> HttpStream {
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let io = h2_pipe_inner(send, recv, None, Some(closed_rx));
+    HttpStream { inner: io, _closed: Some(closed_tx) }
+}
+
 /// Bridges an HTTP/2 bidirectional stream (`SendStream` + `RecvStream`) to a
 /// `tokio::io::DuplexStream` suitable for the inner TLS + yamux transport.
 ///
@@ -689,9 +804,18 @@ fn check_response<T>(resp: &Response<T>) -> Result<()> {
 /// upload, `release_capacity` after writing downloaded bytes) and keeps
 /// `driver` alive until the pipe ends.
 fn h2_pipe(
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    driver: Option<Driver>,
+) -> DuplexStream {
+    h2_pipe_inner(send, recv, driver, None)
+}
+
+fn h2_pipe_inner(
     mut send: h2::SendStream<Bytes>,
     mut recv: h2::RecvStream,
     driver: Option<Driver>,
+    closed_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> DuplexStream {
     let (io, pipe) = tokio::io::duplex(BUFFER);
     tokio::spawn(async move {
@@ -717,7 +841,19 @@ fn h2_pipe(
             let _ = writer.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
-        if let Err(e) = run_duplex_pipe(upload, download).await {
+        let res = if let Some(closed_rx) = closed_rx {
+            let pipe_fut = run_duplex_pipe(upload, download);
+            tokio::pin!(pipe_fut);
+            tokio::select! {
+                r = &mut pipe_fut => r,
+                _ = closed_rx => tokio::time::timeout(DRAIN_TIMEOUT, &mut pipe_fut)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP/2 peer closed while flow-blocked"))),
+            }
+        } else {
+            run_duplex_pipe(upload, download).await
+        };
+        if let Err(e) = res {
             tracing::debug!("HTTP/2 stream ended: {e:#}");
         }
     });
@@ -1323,7 +1459,11 @@ mod tests {
             let mut h2 = h2::server::handshake(sock).await.unwrap();
             if let Some(Ok((_req, mut resp))) = h2.accept().await {
                 let (up_tx, up_rx) = mpsc::channel::<(u64, Bytes)>(4);
-                sessions_srv.lock().unwrap().insert(id_srv.clone(), up_tx);
+                let session = PacketSession {
+                    tx: up_tx,
+                    chunk_slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSION_PACKET_CHUNKS)),
+                };
+                sessions_srv.lock().unwrap().insert(id_srv.clone(), session);
                 let ok = Response::builder().header(header::CONTENT_TYPE, OCTET_MIME).body(()).unwrap();
                 let send = resp.send_response(ok, false).unwrap();
                 let guard = SessionGuard { sessions: sessions_srv, id: id_srv };

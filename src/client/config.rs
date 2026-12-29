@@ -789,6 +789,7 @@ impl Parser<'_> {
             user: &self.match_user(), local: &crate::platform::local_user().unwrap_or_default(),
             port: self.cli_port.or(self.out.port).unwrap_or(if self.ours { crate::DEFAULT_PORT } else { 22 }),
             key_alias: self.out.host_key_alias.as_deref(), jump: self.out.proxy_jump.as_deref(),
+            proxy_command: self.out.proxy_command.as_deref(), https_path: self.out.https_path.as_deref(),
         }.expand(pattern);
         match path.map_err(|e| e.to_string()).and_then(|p| expand_include(&self.base, &p.to_string_lossy())) {
             Ok(files) => files,
@@ -846,7 +847,15 @@ impl Parser<'_> {
             }
             match chars.next() {
                 Some('%') => line.push('%'),
-                Some('C') => line.push_str(&crate::client::control::connection_hash(host, port, &user)),
+                Some('C') => line.push_str(&crate::client::control::connection_hash_for(crate::client::control::Endpoint {
+                    host,
+                    port,
+                    user: &user,
+                    key_alias: self.out.host_key_alias.as_deref(),
+                    proxy_jump: self.out.proxy_jump.as_deref(),
+                    proxy_command: self.out.proxy_command.as_deref(),
+                    https_path: self.out.https_path.as_deref(),
+                })),
                 Some('d') => line.push_str(&home.to_string_lossy()),
                 Some('h') => line.push_str(host),
                 Some('i') => line.push_str(&crate::platform::uid().to_string()),
@@ -1073,6 +1082,8 @@ pub(super) struct PathTokens<'a> {
     pub port: u16,
     pub key_alias: Option<&'a str>,
     pub jump: Option<&'a str>,
+    pub proxy_command: Option<&'a str>,
+    pub https_path: Option<&'a str>,
 }
 
 impl PathTokens<'_> {
@@ -1108,7 +1119,15 @@ impl PathTokens<'_> {
                     Some('i') => out.push_str(&crate::platform::uid().to_string()),
                     Some('k') => out.push_str(self.key_alias.unwrap_or(self.alias)),
                     Some('j') => out.push_str(self.jump.unwrap_or_default()),
-                    Some('C') => out.push_str(&super::control::connection_hash(self.host, self.port, self.user)),
+                    Some('C') => out.push_str(&super::control::connection_hash_for(super::control::Endpoint {
+                        host: self.host,
+                        port: self.port,
+                        user: self.user,
+                        key_alias: self.key_alias,
+                        proxy_jump: self.jump,
+                        proxy_command: self.proxy_command,
+                        https_path: self.https_path,
+                    })),
                     Some('L') => out.push_str(crate::platform::hostname().split('.').next().unwrap_or("")),
                     Some('l') => out.push_str(&crate::platform::hostname()),
                     Some('%') => out.push('%'),
@@ -1123,7 +1142,7 @@ impl PathTokens<'_> {
 }
 
 pub fn expand_path(s: &str, home: &Path, host: &str, remote_user: &str, local_user: &str) -> PathBuf {
-    PathTokens { home, host, alias: host, user: remote_user, local: local_user, port: crate::DEFAULT_PORT, key_alias: None, jump: None }
+    PathTokens { home, host, alias: host, user: remote_user, local: local_user, port: crate::DEFAULT_PORT, key_alias: None, jump: None, proxy_command: None, https_path: None }
         .expand(s).unwrap_or_else(|_| s.into())
 }
 

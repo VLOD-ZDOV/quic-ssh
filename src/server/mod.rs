@@ -100,6 +100,9 @@ struct State {
     penalties: penalty::Penalties,
     totp_used: auth::UsedCodes,
     sessions: Arc<persist::Sessions>,
+    /// Serializes pairing attempts per uid so two concurrent clients cannot
+    /// both redeem the same single-use pairing code.
+    pair_locks: std::sync::Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     /// The port qshd listens on (UDP and TCP share it).
     port: u16,
 }
@@ -107,6 +110,15 @@ struct State {
 impl State {
     fn cfg(&self) -> Arc<ServerConfig> {
         self.cfg.read().unwrap().clone()
+    }
+
+    fn pair_lock(&self, uid: u32) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.pair_locks.lock().unwrap();
+        // Opportunistically drop idle entries so the map stays small.
+        if map.len() > 64 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        map.entry(uid).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
     }
 }
 
@@ -212,6 +224,12 @@ impl Startups {
         2 * c.0 >= self.total || 2 * n >= self.per_ip
     }
 
+    fn remaining(&self, ip: IpAddr) -> usize {
+        let c = self.counts.lock().unwrap();
+        let n = c.1.get(&Self::key(ip)).copied().unwrap_or(0);
+        self.total.saturating_sub(c.0).min(self.per_ip.saturating_sub(n))
+    }
+
     fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<Startup> {
         let ip = Self::key(ip);
         let mut c = self.counts.lock().unwrap();
@@ -240,7 +258,7 @@ impl Drop for Startup {
 
 /// Looks up the user who logs in as `name`, and their groups if `groups`.
 /// Blocking (NSS may ask LDAP or SSSD).
-fn resolve_user(name: &str, groups: bool) -> Result<(User, Vec<String>)> {
+fn resolve_user(name: &str, groups: bool, check_locked: bool) -> Result<(User, Vec<String>)> {
     if !valid_user_name(name) {
         bail!("invalid user name");
     }
@@ -249,6 +267,9 @@ fn resolve_user(name: &str, groups: bool) -> Result<(User, Vec<String>)> {
     // (a case-insensitive directory finds "ALICE" for "alice").
     if u.name != name {
         bail!("the account's name is {:?}", u.name);
+    }
+    if check_locked && u.switches() && users::account_locked(&u.name) {
+        bail!("account {name:?} is locked");
     }
     let names = if groups { u.group_names() } else { Vec::new() };
     Ok((u, names))
@@ -276,11 +297,11 @@ fn refused(cfg: &ServerConfig, who: &crate::config::Login, user: &User) -> Optio
 /// The settings for a login of `name` from `addr`, and why it would be
 /// refused, found as a real login finds them: for `qshd -T -C`.
 pub fn check_login(global: &ServerConfig, name: &str, addr: IpAddr) -> (ServerConfig, Option<String>) {
-    let (user, groups, error) = match resolve_user(name, global.needs_groups()) {
+    let (user, groups, error) = match resolve_user(name, global.needs_groups(), !global.use_pam) {
         Ok((u, g)) => (Some(u), g, None),
         Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
     };
-    let who = crate::config::Login { user: name, groups: &groups, addr: addr.to_canonical() };
+    let who = crate::config::Login { user: name, groups: &groups, addr: Some(addr.to_canonical()) };
     let cfg = global.for_login(&who);
     let verdict = match user {
         Some(u) => refused(&cfg, &who, &u),
@@ -403,10 +424,11 @@ pub async fn bind(cfg: &ServerConfig, host: &Identity) -> Result<Listener> {
         crate::transport::https::check_backend(cfg.listen, cfg.tcp, path)?;
         return Listener::bind_http(cfg.listen, tls, path.clone()).await;
     }
-    match Listener::bind(cfg.listen, tls.clone(), cfg.tcp, alive).await {
+    let allow_migration = cfg.needs_address().is_none();
+    match Listener::bind(cfg.listen, tls.clone(), cfg.tcp, alive, allow_migration).await {
         Err(e) if cfg.listen.ip() == Ipv6Addr::UNSPECIFIED => {
             debug!("dual-stack bind failed ({e:#}), using IPv4 only");
-            Listener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.listen.port()), tls, cfg.tcp, alive).await
+            Listener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.listen.port()), tls, cfg.tcp, alive, allow_migration).await
         }
         other => other,
     }
@@ -420,13 +442,19 @@ pub async fn serve(listener: Listener, cfg: ServerConfig, host: &Identity, reloa
     let scope = cfg.session_scope;
     tokio::task::spawn_blocking(move || users::set_session_scope(scope)).await?;
     let limit = Arc::new(Semaphore::new(cfg.max_connections));
-    let startups = Startups::new(cfg.max_startups, cfg.max_startups_per_ip);
+    let per_ip = if cfg.http_path.is_some() { cfg.max_startups } else { cfg.max_startups_per_ip };
+    let startups = Startups::new(cfg.max_startups, per_ip);
+    // Reject saturated http_path requests with HTTP 503 before replying 200 OK.
+    let (lim_admit, st_admit) = (limit.clone(), startups.clone());
+    listener.set_http_admit(Arc::new(move |ip, in_flight| {
+        lim_admit.available_permits() > in_flight && st_admit.remaining(ip) > in_flight
+    }));
     let sessions = Arc::new(persist::Sessions::new(Duration::from_secs(cfg.session_timeout)));
     let mut exempt = cfg.per_source_penalty_exempt_list.clone();
     // Behind an HTTP reverse proxy every client arrives from loopback; banning
     // loopback on one bad probe would lock out all users.
     if cfg.http_path.is_some() {
-        for lo in ["127.0.0.1", "::1"] {
+        for lo in ["127.0.0.0/8", "::1"] {
             if !exempt.iter().any(|e| e == lo) {
                 exempt.push(lo.into());
             }
@@ -442,6 +470,7 @@ pub async fn serve(listener: Listener, cfg: ServerConfig, host: &Identity, reloa
         penalties,
         totp_used: Default::default(),
         sessions,
+        pair_locks: Default::default(),
         port: listener.local_addr()?.port(),
     });
     #[cfg(unix)]
@@ -491,14 +520,21 @@ pub async fn serve(listener: Listener, cfg: ServerConfig, host: &Identity, reloa
                     let conn = Arc::new(conn);
                     let mut outcome = Outcome::NoAuth;
                     if let Err(e) = handle_conn(&conn, state.clone(), startup, &mut outcome).await {
-                        debug!("{addr}: {e:#}");
+                        debug!("{}: {e:#}", conn.remote_addr());
                     }
-                    if state.penalties.record(addr.ip(), outcome) {
-                        warn!("{addr}: too many failed logins; dropping its connections for a while (per_source_penalties)");
+                    let final_ip = conn.remote_addr().ip();
+                    if state.penalties.record(final_ip, outcome) {
+                        warn!("{final_ip}: too many failed logins; dropping its connections for a while (per_source_penalties)");
+                    }
+                    if final_ip != addr.ip() && state.penalties.record(addr.ip(), outcome) {
+                        warn!("{}: too many failed logins; dropping its connections for a while (per_source_penalties)", addr.ip());
                     }
                     // Dropping a QUIC connection discards unsent data, so let the
-                    // client read the final reply (e.g. "access denied") and hang up first.
-                    let _ = tokio::time::timeout(LINGER, conn.closed()).await;
+                    // client read the final reply (e.g. "access denied") and hang up first,
+                    // except when the client already timed out login_grace_time.
+                    if outcome != Outcome::GraceExceeded {
+                        let _ = tokio::time::timeout(LINGER, conn.closed()).await;
+                    }
                 }
                 Err(e) => {
                     debug!("{addr}: handshake failed: {e:#}");
@@ -513,10 +549,121 @@ pub async fn serve(listener: Listener, cfg: ServerConfig, host: &Identity, reloa
     }
 }
 
+struct AuthedConn {
+    user: User,
+    grant: Grant,
+    cfg: Arc<ServerConfig>,
+    resume: Option<Vec<u8>>,
+    totp_verified: bool,
+    code_expires: Option<tokio::time::Instant>,
+    login_ip: Option<IpAddr>,
+    name: String,
+}
+
 /// Serves one connection; `outcome` tells how its login went (for penalties).
 async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outcome: &mut Outcome) -> Result<()> {
-    let started = tokio::time::Instant::now();
+    let grace_secs = state.cfg().login_grace_time;
+    let authed = if grace_secs == 0 {
+        pre_auth(conn, &state, outcome).await?
+    } else {
+        match tokio::time::timeout(Duration::from_secs(grace_secs), pre_auth(conn, &state, outcome)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                *outcome = Outcome::GraceExceeded;
+                drop(startup);
+                conn.close().await;
+                bail!("login took too long");
+            }
+        }
+    };
+    drop(startup);
+    let Some(AuthedConn { user, grant, cfg, resume, totp_verified, code_expires, login_ip, name }) = authed else {
+        return Ok(());
+    };
+
+    let user = Arc::new(user);
+    let grant = Arc::new(grant);
+    let sessions_limit = Arc::new(Semaphore::new(cfg.max_sessions));
+    let remote_listeners = Arc::new(Semaphore::new(MAX_REMOTE_LISTENERS));
+    let agent = Arc::new(agent::AgentSocket::default());
+    let x11 = Arc::new(x11::X11::default());
+    let udp_flows: crate::transport::UdpFlows = Arc::default();
+    let udp_demux = crate::transport::spawn_udp_demux(conn, &udp_flows);
+    let next_udp_flow = Arc::new(std::sync::atomic::AtomicU32::new(0x8000_0001));
+    // Lets running sessions notice a dead connection even after the client
+    // finished sending on their stream.
+    let (closed_tx, closed_rx) = watch::channel(false);
+    while let Some((send, recv)) = conn.accept_bi().await {
+        let cur_ip = conn.client_ip();
+        if cur_ip != login_ip {
+            if let Some(ip) = cur_ip {
+                if state.penalties.refused(ip).is_some() {
+                    warn!("{ip}: dropping migrated connection from penalized address");
+                    conn.close().await;
+                    break;
+                }
+            }
+            if grant.ip_restricted || state.cfg().needs_address().is_some() {
+                warn!("{}: dropping migrated connection for IP-restricted login {name:?}", conn.remote_addr());
+                conn.close().await;
+                break;
+            }
+        }
+        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit, remote_listeners, udp_flows, next_udp_flow) = (
+            user.clone(),
+            state.clone(),
+            closed_rx.clone(),
+            conn.clone(),
+            grant.clone(),
+            agent.clone(),
+            x11.clone(),
+            resume.clone(),
+            cfg.clone(),
+            sessions_limit.clone(),
+            remote_listeners.clone(),
+            udp_flows.clone(),
+            next_udp_flow.clone(),
+        );
+        tokio::spawn(async move {
+            let ctx = StreamCtx {
+                conn: &conn,
+                user: &user,
+                grant: &grant,
+                state: &state,
+                cfg: &cfg,
+                sessions: &sessions_limit,
+                remote_listeners: &remote_listeners,
+                agent: &agent,
+                x11: &x11,
+                resume_only: resume.as_deref(),
+                totp_verified,
+                code_expires,
+                udp_flows: &udp_flows,
+                next_udp_flow: &next_udp_flow,
+            };
+            if let Err(e) = handle_stream(send, recv, ctx, closed).await {
+                debug!("{}: stream error: {e:#}", conn.remote_addr());
+            }
+        });
+    }
+    if let Some(d) = udp_demux {
+        d.abort();
+    }
+    let _ = closed_tx.send(true);
+    info!("{}: {name} disconnected", conn.remote_addr());
+    Ok(())
+}
+
+/// Runs the entire pre-auth handshake (hello, auth, TOTP, chroot, welcome)
+/// inside a single `login_grace_time` budget so a zero-window QUIC peer cannot
+/// stall `write_msg` while holding a `Startup` slot.
+async fn pre_auth(conn: &Arc<Conn>, state: &State, outcome: &mut Outcome) -> Result<Option<AuthedConn>> {
+    if state.penalties.refused(conn.remote_addr().ip()).is_some() {
+        conn.close().await;
+        return Ok(None);
+    }
     let addr = conn.remote_addr();
+    let client_ip = conn.client_ip();
     let key = conn.peer_key();
     let (mut send, mut recv, hello) = tokio::time::timeout(HELLO_TIMEOUT, async {
         let (send, mut recv) = conn.accept_bi().await.context("closed before hello")?;
@@ -541,8 +688,8 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
     // User lookups (NSS: maybe LDAP or SSSD) and reading the key files can
     // block: never on a worker thread, which may be the one driving the network.
     let global = state.cfg();
-    let (n, groups) = (name.clone(), global.needs_groups());
-    let looked_up = tokio::task::spawn_blocking(move || resolve_user(&n, groups)).await?;
+    let (n, groups, check_locked) = (name.clone(), global.needs_groups(), !global.use_pam);
+    let looked_up = tokio::task::spawn_blocking(move || resolve_user(&n, groups, check_locked)).await?;
     let (user, groups) = match looked_up {
         Ok((u, g)) => (Some(u), g),
         Err(e) => {
@@ -551,7 +698,7 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         }
     };
     // This login's settings ([[match]] blocks applied).
-    let who = crate::config::Login { user: &name, groups: &groups, addr: addr.ip().to_canonical() };
+    let who = crate::config::Login { user: &name, groups: &groups, addr: client_ip };
     let cfg = Arc::new(global.for_login(&who));
     // A user the config keeps out goes through the same steps as an
     // unknown one, so the answer does not tell which users exist.
@@ -570,19 +717,15 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             write_msg(&mut send, &Reply::Banner(text)).await?;
         }
     }
-    // For the whole login, like sshd's LoginGraceTime (not for each step).
-    let grace = match cfg.login_grace_time {
-        0 => Duration::MAX,
-        s => Duration::from_secs(s),
-    };
-    let left = || grace.saturating_sub(started.elapsed());
     if resume.is_some() && !cfg!(feature = "persist") {
         *outcome = Outcome::AuthFailed;
-        return write_msg(&mut send, &Reply::Err("this qshd was built without persist (no sessions to resume)".into())).await;
+        write_msg(&mut send, &Reply::Err("this qshd was built without persist (no sessions to resume)".into())).await?;
+        return Ok(None);
     }
     if pairing && !cfg!(feature = "pair") {
         *outcome = Outcome::AuthFailed;
-        return write_msg(&mut send, &Reply::Err("this qshd was built without pairing; add the key to authorized_keys".into())).await;
+        write_msg(&mut send, &Reply::Err("this qshd was built without pairing; add the key to authorized_keys".into())).await?;
+        return Ok(None);
     }
     if pairing {
         // A paired key would go to a file this server does not read.
@@ -591,25 +734,22 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             // A pairing that does not add a key counts as a failed login,
             // for unknown users too (penalties must not tell them apart).
             Some(user) => {
-                *outcome = match tokio::time::timeout(left(), pair(conn, &state, &user, send, recv)).await {
-                    Ok(Ok(true)) => Outcome::LoggedIn,
-                    Ok(Ok(false)) => Outcome::AuthFailed,
-                    Ok(Err(e)) => {
+                *outcome = match pair(conn, state, &user, send, recv).await {
+                    Ok(true) => Outcome::LoggedIn,
+                    Ok(false) => Outcome::AuthFailed,
+                    Err(e) => {
                         *outcome = Outcome::AuthFailed;
                         return Err(e);
                     }
-                    Err(_) => {
-                        *outcome = Outcome::GraceExceeded;
-                        bail!("pairing took too long");
-                    }
                 };
-                return Ok(());
+                return Ok(None);
             }
             // Same answer, after the same time, as for an existing user
             // without a code, so names cannot be probed.
             None => {
                 *outcome = Outcome::AuthFailed;
-                return refuse_pairing(&mut send, tokio::time::Instant::now()).await;
+                refuse_pairing(&mut send, tokio::time::Instant::now()).await?;
+                return Ok(None);
             }
         }
     }
@@ -646,7 +786,7 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         command: command.as_ref(),
         #[cfg(unix)]
         mimic: mimic.as_ref(),
-        login: crate::authkeys::Login { user: &name, ip: addr.ip().to_canonical(), now: auth::now(), principals: principals.as_deref() },
+        login: crate::authkeys::Login { user: &name, ip: client_ip, now: auth::now(), principals: principals.as_deref() },
         exporter: conn.exporter(),
     };
     let mut granted = checker.check(&auth::tls_key(key)).await.ok().map(|g| (g, format!("ED25519 {}", key.fingerprint())));
@@ -655,18 +795,11 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         // afterwards (as on the password path). The refused TLS key is not:
         // clients send a throwaway one on purpose.
         let mut failed = false;
-        let attempt = auth::key_auth(&mut send, &mut recv, &checker, cfg.max_auth_tries, &mut failed);
-        let result = tokio::time::timeout(left(), attempt).await;
+        let result = auth::key_auth(&mut send, &mut recv, &checker, cfg.max_auth_tries, &mut failed).await;
         if failed {
             *outcome = Outcome::AuthFailed;
         }
-        granted = match result {
-            Ok(result) => result?,
-            Err(_) => {
-                *outcome = Outcome::GraceExceeded;
-                bail!("login took too long");
-            }
-        };
+        granted = result?;
     }
     // Whether PAM's account check has been done (`use_pam`).
     let mut account_checked = false;
@@ -678,27 +811,17 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         let root_ok = user.as_ref().is_none_or(|u| u.uid != 0) || cfg.permit_root_login == PermitRootLogin::Yes;
         let candidate = user.as_ref().filter(|_| root_ok);
         #[cfg(all(feature = "pam", target_os = "linux"))]
-        let attempt = async {
-            if cfg.use_pam {
-                auth::pam_password_auth(&mut send, &mut recv, candidate, &cfg, &checker.login).await
-            } else {
-                auth::password_auth(&mut send, &mut recv, candidate, cfg.permit_empty_passwords, &checker.login).await
-            }
+        let ok = if cfg.use_pam {
+            auth::pam_password_auth(&mut send, &mut recv, candidate, &cfg, &checker.login).await?
+        } else {
+            auth::password_auth(&mut send, &mut recv, candidate, cfg.permit_empty_passwords, &checker.login).await?
         };
         #[cfg(not(all(feature = "pam", target_os = "linux")))]
-        let attempt = auth::password_auth(&mut send, &mut recv, candidate, cfg.permit_empty_passwords, &checker.login);
-        match tokio::time::timeout(left(), attempt).await {
-            Ok(Ok(true)) => {
-                granted = Some((crate::authkeys::Grant::default(), "password".to_string()));
-                // pam_password_auth checked the account already.
-                account_checked = cfg.use_pam;
-            }
-            Ok(Ok(false)) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                *outcome = Outcome::GraceExceeded;
-                bail!("login took too long");
-            }
+        let ok = auth::password_auth(&mut send, &mut recv, candidate, cfg.permit_empty_passwords, &checker.login).await?;
+        if ok {
+            granted = Some((crate::authkeys::Grant::default(), "password".to_string()));
+            // pam_password_auth checked the account already.
+            account_checked = cfg.use_pam;
         }
     }
     // Root with forced-commands-only: only keys with a forced command of
@@ -712,16 +835,23 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         }
         ok
     });
-    let (Some(user), Some((mut grant, how))) = (user, granted) else {
+    let (Some(mut user), Some((mut grant, how))) = (user, granted) else {
         *outcome = Outcome::AuthFailed;
         warn!("{addr}: no authorized key for {name:?} (TLS key {})", key.fingerprint());
         write_msg(&mut send, &Reply::Err("access denied".into())).await?;
-        return Ok(());
+        return Ok(None);
     };
+    if grant.ip_restricted && conn.client_ip() != client_ip {
+        *outcome = Outcome::AuthFailed;
+        warn!("{}: {name}: client IP changed during login for IP-restricted key", conn.remote_addr());
+        write_msg(&mut send, &Reply::Err("access denied".into())).await?;
+        return Ok(None);
+    }
     // PAM's account check (pam_access, pam_nologin, expiry) for every login.
     #[cfg(all(feature = "pam", target_os = "linux"))]
     if cfg.use_pam && !account_checked {
-        let (service, account, rhost) = (cfg.pam_service.clone(), user.name.clone(), addr.ip().to_canonical().to_string());
+        let rhost = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let (service, account) = (cfg.pam_service.clone(), user.name.clone());
         match tokio::task::spawn_blocking(move || pam::account(&service, &account, &rhost)).await? {
             pam::Account::Ok => {}
             // As sshd: a password marked for a change (`passwd -e`) must be
@@ -730,13 +860,13 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
                 *outcome = Outcome::AuthFailed;
                 warn!("{addr}: {name}: the password has expired and must be changed (login with {how} refused)");
                 write_msg(&mut send, &Reply::Err("your password has expired: change it first (passwd, as root or over ssh)".into())).await?;
-                return Ok(());
+                return Ok(None);
             }
             pam::Account::Refused(reason) => {
                 *outcome = Outcome::AuthFailed;
                 warn!("{addr}: {name}: refused by PAM's account check: {reason}");
                 write_msg(&mut send, &Reply::Err("access denied".into())).await?;
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -749,9 +879,26 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
             *outcome = Outcome::AuthFailed;
             warn!("{addr}: {name}: refused because /etc/nologin exists");
             write_msg(&mut send, &Reply::Err(text)).await?;
-            return Ok(());
+            return Ok(None);
         }
     }
+    // Resolve chroot_directory before checking resume ownership so a session
+    // started outside a chroot cannot be resumed into one (or vice versa).
+    user.chroot = match cfg.chroot_for(&user.name, user.uid, &user.home) {
+        // Nothing confines a session on Windows: refused, not ignored.
+        #[cfg(windows)]
+        Ok(Some(_)) => {
+            warn!("{addr}: {name}: chroot_directory is not supported on Windows");
+            write_msg(&mut send, &Reply::Err("access denied".into())).await?;
+            return Ok(None);
+        }
+        Ok(c) => c,
+        Err(e) => {
+            warn!("{addr}: {name}: {e:#}");
+            write_msg(&mut send, &Reply::Err("access denied".into())).await?;
+            return Ok(None);
+        }
+    };
     // Server-wide limits go into the grant before checking resume ownership so
     // a token from a differently-restricted key cannot bypass 2FA or widen grants.
     if let Some(c) = &cfg.force_command {
@@ -761,117 +908,67 @@ async fn handle_conn(conn: &Arc<Conn>, state: Arc<State>, startup: Startup, outc
         grant.restrictions.no_pty = true;
     }
     // Resuming a session that this user started after a full login: the
-    // session token stands in for the second factor. Such a connection may
-    // resume that one session and carry on its forwards, nothing else (see
-    // StreamCtx::resume_only and `goes_on`).
-    if let Some(token) = &resume {
-        if !state.sessions.owns(token, user.uid, &grant.restrictions) {
-            write_msg(&mut send, &Reply::Err(persist::GONE.into())).await?;
-            return Ok(());
+    // session token stands in for the second factor only if the session
+    // actually passed TOTP and its `totp_valid_for` window has not expired.
+    let resume_policy = if let Some(token) = &resume {
+        match state.sessions.resume_policy(token, user.uid, &grant.restrictions, &user.chroot) {
+            Some(p) => Some(p),
+            None => {
+                write_msg(&mut send, &Reply::Err(persist::GONE.into())).await?;
+                return Ok(None);
+            }
         }
-    }
-    // Likewise for one-time codes.
+    } else {
+        None
+    };
     *outcome = Outcome::AuthFailed;
-    let second = async {
-        if resume.is_some() {
-            return Ok(Ok(false));
-        }
-        auth::second_factor(&mut send, &mut recv, &user, cfg.totp, version, &state.totp_used).await
-    };
-    let code_given = match tokio::time::timeout(left(), second).await {
-        Err(_) => {
-            *outcome = Outcome::GraceExceeded;
-            bail!("login took too long");
-        }
-        Ok(Err(e)) => return Err(e),
-        Ok(Ok(Err(msg))) => {
-            warn!("{addr}: {name}: second factor failed");
-            *outcome = Outcome::AuthFailed;
-            write_msg(&mut send, &Reply::Err(msg)).await?;
-            return Ok(());
-        }
-        Ok(Ok(Ok(code))) => code,
-    };
-    let mut user = user;
-    user.chroot = match cfg.chroot_for(&user.name, user.uid, &user.home) {
-        // Nothing confines a session on Windows: refused, not ignored.
-        #[cfg(windows)]
-        Ok(Some(_)) => {
-            warn!("{addr}: {name}: chroot_directory is not supported on Windows");
-            write_msg(&mut send, &Reply::Err("access denied".into())).await?;
-            return Ok(());
-        }
-        Ok(c) => c,
-        Err(e) => {
-            warn!("{addr}: {name}: {e:#}");
-            write_msg(&mut send, &Reply::Err("access denied".into())).await?;
-            return Ok(());
+    let skip_second_factor = resume_policy.as_ref().is_some_and(|p| {
+        cfg.totp == crate::config::Totp::Off
+            || (p.totp_verified && p.code_expires.is_none_or(|exp| tokio::time::Instant::now() < exp))
+    });
+    let (totp_verified, code_expires) = if skip_second_factor {
+        let p = resume_policy.as_ref().unwrap();
+        let exp = match (p.code_expires, p.totp_verified && cfg.totp_valid_for > 0) {
+            (Some(existing), _) => Some(existing),
+            (None, true) => Some(tokio::time::Instant::now() + Duration::from_secs(cfg.totp_valid_for)),
+            (None, false) => None,
+        };
+        (p.totp_verified, exp)
+    } else {
+        match auth::second_factor(&mut send, &mut recv, &user, cfg.totp, version, &state.totp_used).await? {
+            Err(msg) => {
+                warn!("{addr}: {name}: second factor failed");
+                *outcome = Outcome::AuthFailed;
+                write_msg(&mut send, &Reply::Err(msg)).await?;
+                return Ok(None);
+            }
+            Ok(code_given) => {
+                let exp = (code_given && cfg.totp_valid_for > 0)
+                    .then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.totp_valid_for));
+                if code_given {
+                    if let Some(token) = &resume {
+                        state.sessions.refresh_totp(token, user.uid, exp);
+                    }
+                }
+                (code_given, exp)
+            }
         }
     };
-    info!("{addr}: {name} logged in with {how} over {}", conn.transport_name());
+    info!("{}: {name} logged in with {how} over {}", conn.remote_addr(), conn.transport_name());
     *outcome = Outcome::LoggedIn;
     conn.logged_in(version);
     let welcome = if version >= 4 { Reply::Welcome { version: VERSION } } else { Reply::Ok };
     write_msg(&mut send, &welcome).await?;
-    drop(startup);
-
-    let user = Arc::new(user);
-    let grant = Arc::new(grant);
-    let sessions_limit = Arc::new(Semaphore::new(cfg.max_sessions));
-    let remote_listeners = Arc::new(Semaphore::new(MAX_REMOTE_LISTENERS));
-    // A shared connection outlives the code it was opened with only so long.
-    let code_expires = (code_given && cfg.totp_valid_for > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(cfg.totp_valid_for));
-    let agent = Arc::new(agent::AgentSocket::default());
-    let x11 = Arc::new(x11::X11::default());
-    let udp_flows: crate::transport::UdpFlows = Arc::default();
-    let udp_demux = crate::transport::spawn_udp_demux(conn, &udp_flows);
-    let next_udp_flow = Arc::new(std::sync::atomic::AtomicU32::new(0x8000_0001));
-    // Lets running sessions notice a dead connection even after the client
-    // finished sending on their stream.
-    let (closed_tx, closed_rx) = watch::channel(false);
-    while let Some((send, recv)) = conn.accept_bi().await {
-        let (user, state, closed, conn, grant, agent, x11, resume, cfg, sessions_limit, remote_listeners, udp_flows, next_udp_flow) = (
-            user.clone(),
-            state.clone(),
-            closed_rx.clone(),
-            conn.clone(),
-            grant.clone(),
-            agent.clone(),
-            x11.clone(),
-            resume.clone(),
-            cfg.clone(),
-            sessions_limit.clone(),
-            remote_listeners.clone(),
-            udp_flows.clone(),
-            next_udp_flow.clone(),
-        );
-        tokio::spawn(async move {
-            let ctx = StreamCtx {
-                conn: &conn,
-                user: &user,
-                grant: &grant,
-                state: &state,
-                cfg: &cfg,
-                sessions: &sessions_limit,
-                remote_listeners: &remote_listeners,
-                agent: &agent,
-                x11: &x11,
-                resume_only: resume.as_deref(),
-                code_expires,
-                udp_flows: &udp_flows,
-                next_udp_flow: &next_udp_flow,
-            };
-            if let Err(e) = handle_stream(send, recv, ctx, closed).await {
-                debug!("{addr}: stream error: {e:#}");
-            }
-        });
-    }
-    if let Some(d) = udp_demux {
-        d.abort();
-    }
-    let _ = closed_tx.send(true);
-    info!("{addr}: {name} disconnected");
-    Ok(())
+    Ok(Some(AuthedConn {
+        user,
+        grant,
+        cfg,
+        resume,
+        totp_verified,
+        code_expires,
+        login_ip: conn.client_ip(),
+        name,
+    }))
 }
 
 /// `SSH_CLIENT` and `SSH_CONNECTION` as sshd sets them: programs (shell
@@ -911,6 +1008,8 @@ struct StreamCtx<'a> {
     x11: &'a x11::X11,
     /// Logged in with `Hello::Resume` (no second factor): only this session may be resumed.
     resume_only: Option<&'a [u8]>,
+    /// Whether this connection completed TOTP (directly or inherited via valid resume).
+    totp_verified: bool,
     /// `totp_valid_for`: when the one-time code of this connection runs out.
     code_expires: Option<tokio::time::Instant>,
     udp_flows: &'a crate::transport::UdpFlows,
@@ -918,7 +1017,7 @@ struct StreamCtx<'a> {
 }
 
 async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_>, closed: watch::Receiver<bool>) -> Result<()> {
-    let StreamCtx { conn, user, grant, state, cfg, sessions, remote_listeners, agent, x11, resume_only, code_expires, udp_flows, next_udp_flow } = ctx;
+    let StreamCtx { conn, user, grant, state, cfg, sessions, remote_listeners, agent, x11, resume_only, totp_verified, code_expires, udp_flows, next_udp_flow } = ctx;
     let request = match read_msg(&mut recv).await {
         Ok(r) => r,
         // A request type from a newer client: say so instead of dropping the stream.
@@ -934,24 +1033,29 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
     }
     // Pings (ServerAlive) and the forwards of what is already running: a
     // port stays usable as long as the connection, and across a reconnect.
-    // The session they belong to may have them anyway, and what the login
-    // may do still limits them below.
-    let goes_on = matches!(
-        request,
-        Request::Ping
-            | Request::DirectTcp { .. }
-            | Request::DirectUdp { .. }
-            | Request::DirectStreamLocal { .. }
-            | Request::RemoteForward { .. }
-            | Request::RemoteUdpForward { .. }
-            | Request::RemoteForwardStreamLocal { .. }
-            | Request::AgentForward
-    );
+    // On a resumed connection after `totp_valid_for` expiry, only Ping goes on
+    // so an expired resume cannot keep opening arbitrary new forwards.
+    let expired = code_expires.is_some_and(|t| tokio::time::Instant::now() >= t);
+    let goes_on = if resume_only.is_some() && expired {
+        matches!(request, Request::Ping)
+    } else {
+        matches!(
+            request,
+            Request::Ping
+                | Request::DirectTcp { .. }
+                | Request::DirectUdp { .. }
+                | Request::DirectStreamLocal { .. }
+                | Request::RemoteForward { .. }
+                | Request::RemoteUdpForward { .. }
+                | Request::RemoteForwardStreamLocal { .. }
+                | Request::AgentForward
+        )
+    };
     // Once the code has run out, nothing else new: not a session, a copy, a
     // socket or a resumed session, any of which a shared connection could
     // otherwise go on opening without a code. `MayStart` is refused too:
     // that is how a client learns it.
-    if !goes_on && code_expires.is_some_and(|t| tokio::time::Instant::now() >= t) {
+    if !goes_on && expired {
         return write_msg(&mut send, &Reply::Err("the one-time code of this connection has expired (totp_valid_for): connect again".into())).await;
     }
     if let Some(allowed) = resume_only {
@@ -1022,7 +1126,10 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
                 last_login: None,
                 chroot: user.chroot.clone(),
                 // A PAM session around the program, opened as root.
-                pam: (cfg.use_pam && user.switches()).then(|| (cfg.pam_service.clone(), conn.remote_addr().ip().to_canonical().to_string(), user.name.clone())),
+                pam: (cfg.use_pam && user.switches()).then(|| {
+                    let rhost = conn.client_ip().map(|ip| ip.to_string()).unwrap_or_default();
+                    (cfg.pam_service.clone(), rhost, user.name.clone())
+                }),
             },
             command: run,
             sftp,
@@ -1040,7 +1147,7 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
                 .collect(),
             client_env: client_env.into_iter().filter(|(k, _)| cfg.accepts_env(k)).collect(),
             pty: pty.filter(|_| !limits.no_pty),
-            remote: Some(conn.remote_addr().ip().to_canonical()),
+            remote: conn.client_ip(),
             agent: None,
         }
     };
@@ -1065,10 +1172,14 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
                 return exec::run(send, recv, user, spec, closed).await;
             }
             spec.agent = agent.relay();
-            state.sessions.start(send, recv, user, limits, spec, closed).await
+            let policy = persist::ResumePolicy { totp_verified, code_expires, chroot: user.chroot.clone() };
+            state.sessions.start(send, recv, user, limits, policy, spec, closed).await
         }
         Request::Resume { token, received } => state.sessions.resume(send, recv, user, limits, &token, received, closed).await,
-        Request::Hold => state.sessions.hold(send, recv, user, limits, closed).await,
+        Request::Hold => {
+            let policy = persist::ResumePolicy { totp_verified, code_expires, chroot: user.chroot.clone() };
+            state.sessions.hold(send, recv, user, limits, policy, closed).await
+        }
         // Like sshd, through the user's shell, so restricted shells (nologin, git-shell) apply.
         Request::Subsystem { name, env } => match subsystem_command(cfg, user, &name) {
             Some(cmd) => {
@@ -1238,7 +1349,7 @@ async fn handle_stream(mut send: SendHalf, mut recv: RecvHalf, ctx: StreamCtx<'_
             if !cfg.agent_forwarding() || limits.no_agent_forwarding {
                 return write_msg(&mut send, &Reply::Err("agent forwarding is not allowed".into())).await;
             }
-            let kept = resume_only.and_then(|token| state.sessions.agent(token, user.uid, limits));
+            let kept = resume_only.and_then(|token| state.sessions.agent(token, user.uid, limits, &user.chroot));
             agent::forward(send, recv, conn.clone(), user, agent, kept).await
         }
         #[cfg(unix)]
@@ -2121,7 +2232,13 @@ async fn speed_up(mut send: SendHalf, mut recv: RecvHalf, bytes: u64) -> Result<
 /// as the error (at most 4 KiB of each).
 async fn run_helper(user: &User, args: &[&str]) -> Result<String> {
     use tokio::io::AsyncReadExt;
-    let mut child = user.helper(args)?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = user
+        .helper(args)?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let (mut stdout, mut stderr) = (child.stdout.take().expect("piped").take(4096), child.stderr.take().expect("piped").take(4096));
     let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
@@ -2142,6 +2259,9 @@ async fn pair(conn: &Arc<Conn>, state: &State, user: &User, mut send: SendHalf, 
     let addr = conn.remote_addr();
     let key = conn.peer_key();
     let started = tokio::time::Instant::now();
+    // Serialize pairing per user so two concurrent clients cannot both redeem
+    // the same single-use pairing code before `internal-add-key` discards it.
+    let _pair_guard = state.pair_lock(user.uid).lock_owned().await;
     let code = match run_helper(user, &["internal-pair-take"]).await {
         Ok(code) => code,
         Err(e) => {

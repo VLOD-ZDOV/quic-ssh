@@ -64,6 +64,9 @@ pub fn code(secret: &[u8], counter: u64) -> u32 {
 /// must be remembered so the same code cannot be used twice; steps up to
 /// `used` are rejected.
 pub fn verify(secret: &[u8], answer: &str, now: u64, used: Option<u64>) -> Option<u64> {
+    if answer.len() > 64 {
+        return None;
+    }
     let answer: String = answer.chars().filter(|c| !c.is_whitespace()).collect();
     if answer.len() != DIGITS as usize || !answer.bytes().all(|b| b.is_ascii_digit()) {
         return None;

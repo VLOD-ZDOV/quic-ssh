@@ -612,6 +612,12 @@ pub fn hidden(c: char) -> bool {
             | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
+/// Strips control/invisible characters (including terminal escapes and bidi
+/// overrides) and caps length so untrusted peer strings are safe to print.
+pub fn sanitize(text: &str, max_chars: usize) -> String {
+    text.chars().filter(|&c| !hidden(c)).take(max_chars).collect()
+}
+
 pub fn valid_user_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('-')

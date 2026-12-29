@@ -231,13 +231,27 @@ pub fn become_user(args: &[String]) -> Result<std::convert::Infallible> {
         }
         enter_chroot(root)?;
     }
-    #[cfg(not(target_vendor = "apple"))]
     if switch {
-        let groups: Vec<Gid> = match groups.as_str() {
-            "-" => Vec::new(),
-            list => list.split(',').map(|g| g.parse().map(Gid::from_raw)).collect::<Result<_, _>>()?,
-        };
-        nix::unistd::setgroups(&groups)?;
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let groups: Vec<Gid> = match groups.as_str() {
+                "-" => Vec::new(),
+                list => list.split(',').map(|g| g.parse().map(Gid::from_raw)).collect::<Result<_, _>>()?,
+            };
+            nix::unistd::setgroups(&groups)?;
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let _ = groups;
+            // Drop root's supplementary groups in-process so internal-* runs
+            // inside chroot without exec()ing an attacker-reachable path.
+            let primary = [gid.as_raw()];
+            #[allow(unsafe_code)]
+            let rc = unsafe { libc::setgroups(1, primary.as_ptr()) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error()).context("failed to clear supplementary groups");
+            }
+        }
         nix::unistd::setgid(gid)?;
         nix::unistd::setuid(uid)?;
         // Refuse to go on if root privileges could be regained.
@@ -249,21 +263,6 @@ pub fn become_user(args: &[String]) -> Result<std::convert::Infallible> {
             session.hang_up_with_parent()?;
         }
     }
-    // macOS: the system drops root's supplementary groups when it switches
-    // the user (membership is looked up dynamically there); the rc file
-    // below runs as the user the same way.
-    #[cfg(target_vendor = "apple")]
-    let as_user = |c: &mut std::process::Command| {
-        if switch {
-            c.uid(uid.as_raw()).gid(gid.as_raw());
-        }
-    };
-    #[cfg(target_vendor = "apple")]
-    {
-        let _ = groups;
-        as_user(&mut cmd);
-    }
-    #[cfg(not(target_vendor = "apple"))]
     let as_user = |_: &mut std::process::Command| {};
     // The session's variables, now that they cannot act as root (see `User::launch_env`).
     let mut session_env = Vec::new();
@@ -292,8 +291,7 @@ pub fn become_user(args: &[String]) -> Result<std::convert::Infallible> {
     }
     run_prelude(&prelude, in_home, as_user);
     // qshd's own programs run right here: inside a chroot neither a shell
-    // nor qshd's binary need to exist.
-    #[cfg(not(target_vendor = "apple"))]
+    // nor qshd's binary need to exist (and we never exec after chroot).
     if program.starts_with("internal-") {
         let code = match run_internal(program, rest) {
             Ok(()) => 0,
@@ -304,14 +302,6 @@ pub fn become_user(args: &[String]) -> Result<std::convert::Infallible> {
         };
         let _ = io::stdout().flush();
         std::process::exit(code);
-    }
-    #[cfg(target_vendor = "apple")]
-    if program.starts_with("internal-") {
-        // Switched by exec (see above): run qshd itself.
-        let mut own = std::process::Command::new(super::users::exe_path()?);
-        own.arg(program).args(rest);
-        as_user(&mut own);
-        return Err(anyhow::Error::from(own.exec()).context(format!("cannot run {program}")));
     }
     Err(anyhow::Error::from(cmd.exec()).context(format!("cannot run {program}")))
 }
@@ -374,16 +364,10 @@ fn enter_chroot(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the user finds `path` (`test`: `-e` there, `-f` a file). On macOS
-/// this process is still root here: asked as the user, so that a symlink
-/// in their home cannot tell them about places only root sees.
-fn user_finds(test: &str, path: &str, as_user: &impl Fn(&mut std::process::Command)) -> bool {
-    if cfg!(target_vendor = "apple") {
-        let mut cmd = std::process::Command::new("/bin/test");
-        cmd.args([test, path]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        as_user(&mut cmd);
-        cmd.status().is_ok_and(|s| s.success())
-    } else if test == "-f" {
+/// Whether the user finds `path` (`test`: `-e` there, `-f` a file). Privileges
+/// are already dropped to the target user before `run_prelude`.
+fn user_finds(test: &str, path: &str, _as_user: &impl Fn(&mut std::process::Command)) -> bool {
+    if test == "-f" {
         Path::new(path).is_file()
     } else {
         Path::new(path).exists()

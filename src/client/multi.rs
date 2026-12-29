@@ -49,24 +49,49 @@ enum End {
     NotStarted,
 }
 
+/// Maximum bytes buffered for a single output line before truncating and
+/// draining to the next newline, so a host emitting gigabytes without `\n`
+/// cannot OOM the client.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
 async fn pump<R: AsyncRead + Unpin>(r: R, i: usize, err: bool, tx: mpsc::UnboundedSender<Line>) {
+    use tokio::io::AsyncReadExt;
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match r.read_until(b'\n', &mut buf).await {
+        let n = match (&mut r).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut buf).await {
             Ok(0) | Err(_) => return,
-            Ok(_) => {
-                // No control characters (tabs aside): a `\r` or an escape
-                // sequence could overwrite the prefix, posing as another host.
-                let text: String = String::from_utf8_lossy(&buf)
-                    .trim_end_matches(['\n', '\r'])
-                    .chars()
-                    .filter(|&c| c == '\t' || !crate::proto::hidden(c))
-                    .collect();
-                let _ = tx.send(if err { Line::Err(i, text) } else { Line::Out(i, text) });
+            Ok(n) => n,
+        };
+        let truncated = n == MAX_LINE_BYTES && !buf.ends_with(b"\n");
+        if truncated {
+            // Drain the remainder of this oversized line without buffering it.
+            loop {
+                match r.fill_buf().await {
+                    Ok([]) | Err(_) => break,
+                    Ok(avail) => {
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            r.consume(pos + 1);
+                            break;
+                        }
+                        let len = avail.len();
+                        r.consume(len);
+                    }
+                }
             }
         }
+        // No control characters (tabs aside): a `\r` or an escape
+        // sequence could overwrite the prefix, posing as another host.
+        let mut text: String = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\n', '\r'])
+            .chars()
+            .filter(|&c| c == '\t' || !crate::proto::hidden(c))
+            .collect();
+        if truncated {
+            text.push_str(" [truncated]");
+        }
+        let _ = tx.send(if err { Line::Err(i, text) } else { Line::Out(i, text) });
     }
 }
 

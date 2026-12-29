@@ -319,7 +319,9 @@ pub enum Account {
 pub fn account(service: &str, user: &str, rhost: &str) -> Account {
     let run = || -> Result<Result<(), Error>> {
         let mut pam = Pam::start(service, user, log_only(user.to_string()))?;
-        pam.set_rhost(rhost)?;
+        if !rhost.is_empty() {
+            pam.set_rhost(rhost)?;
+        }
         pam.set_tty("ssh")?;
         Ok(pam.acct_mgmt(PAM_SILENT))
     };
@@ -419,7 +421,9 @@ pub fn run_session(service: &str, user: &str, uid: u32, rhost: &str, tty: Option
         None
     });
     let mut pam = Pam::start(service, user, conv)?;
-    pam.set_rhost(rhost)?;
+    if !rhost.is_empty() {
+        pam.set_rhost(rhost)?;
+    }
     pam.set_tty(tty.unwrap_or("ssh"))?;
     pam.open_session().map_err(|e| anyhow::anyhow!("PAM session setup failed: {e}"))?;
     let env = pam.env();

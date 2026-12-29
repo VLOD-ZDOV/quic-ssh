@@ -103,7 +103,7 @@ pub async fn add_to_agent(agent: &mut Agent, key: &PrivateKey, policy: &str, bat
 impl Keyring {
     pub async fn new(target: &Target, explicit: &[PathBuf], tls: &Identity, own: &Identity) -> Keyring {
         let mut files: Vec<PathBuf> = explicit.iter().chain(&target.identity_files).cloned().collect();
-        if files.is_empty() {
+        if files.is_empty() && !target.identities_only {
             if let Ok(home) = home_dir() {
                 files = DEFAULT_KEYS.iter().map(|k| home.join(".ssh").join(k)).collect();
             }
@@ -117,19 +117,43 @@ impl Keyring {
             }
         };
 
-        // Public halves of the key files (readable without a passphrase).
+        // Public halves of the key files (readable without a passphrase), plus
+        // `.pub` files for `IdentitiesOnly yes` agent matching.
         let mut file_keys = Vec::new();
+        let mut wanted: HashSet<Vec<u8>> = HashSet::new();
         for path in &files {
-            let Ok(text) = std::fs::read_to_string(path) else {
-            debug!("no key file {}", path.display());
-            continue;
-        };
-            match PrivateKey::from_openssh(&text) {
-                Ok(k) => file_keys.push((path.clone(), k.public_key().key_data().clone())),
-                Err(e) => debug!("skipping {}: {e}", path.display()),
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(k) = PrivateKey::from_openssh(&text) {
+                    let pub_data = k.public_key().key_data().clone();
+                    if let Ok(blob) = ssh_key::PublicKey::from(pub_data.clone()).to_bytes() {
+                        wanted.insert(blob);
+                    }
+                    file_keys.push((path.clone(), pub_data));
+                    continue;
+                }
+                if let Ok(pk) = ssh_key::PublicKey::from_openssh(text.trim()) {
+                    if let Ok(blob) = pk.to_bytes() {
+                        wanted.insert(blob);
+                    }
+                    continue;
+                }
+                debug!("skipping {}: unrecognized key format", path.display());
+            } else {
+                // Match OpenSSH: `IdentityFile foo` with only `foo.pub` present
+                // still selects the matching key from ssh-agent under IdentitiesOnly.
+                let mut pub_os = path.as_os_str().to_os_string();
+                pub_os.push(".pub");
+                if let Ok(text) = std::fs::read_to_string(PathBuf::from(pub_os)) {
+                    if let Ok(pk) = ssh_key::PublicKey::from_openssh(text.trim()) {
+                        if let Ok(blob) = pk.to_bytes() {
+                            wanted.insert(blob);
+                        }
+                    }
+                } else {
+                    debug!("no key file {}", path.display());
+                }
             }
         }
-        let wanted: HashSet<Vec<u8>> = file_keys.iter().filter_map(|(_, k)| ssh_key::PublicKey::from(k.clone()).to_bytes().ok()).collect();
 
         // Certificates: next to each key file, and from CertificateFile.
         let mut certs: Vec<(PathBuf, crate::keys::Cert)> = Vec::new();

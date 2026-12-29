@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, TransportConfig, VarInt};
 use rustls::pki_types::CertificateDer;
@@ -50,15 +50,22 @@ fn transport_config(server: bool, alive: Option<super::Alive>) -> Arc<TransportC
     // BBR instead of the default Cubic: it does not treat random loss (Wi-Fi,
     // mobile) as congestion; with 1% loss it keeps ~2x the throughput of Cubic.
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    // Enable RFC 9221 unreliable datagrams for UDP forwarding.
-    t.datagram_receive_buffer_size(Some(1 << 20));
-    t.datagram_send_buffer_size(1 << 20);
+    // Enable RFC 9221 unreliable datagrams for UDP forwarding. Keep the server
+    // receive buffer small (64 KiB) since transport parameters are negotiated
+    // before login; UDP datagrams fit in a single packet and drain continuously.
+    t.datagram_receive_buffer_size(Some(if server { 64 << 10 } else { 1 << 20 }));
+    t.datagram_send_buffer_size(if server { 256 << 10 } else { 1 << 20 });
     Arc::new(t)
 }
 
-pub fn server_endpoint(tls: Arc<rustls::ServerConfig>, addr: SocketAddr, alive: Option<super::Alive>) -> Result<Endpoint> {
+fn clean_err(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{}", crate::proto::sanitize(&e.to_string(), 256))
+}
+
+pub fn server_endpoint(tls: Arc<rustls::ServerConfig>, addr: SocketAddr, alive: Option<super::Alive>, allow_migration: bool) -> Result<Endpoint> {
     let crypto = QuicServerConfig::try_from(tls)?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    cfg.migration(allow_migration);
     cfg.transport_config(transport_config(true, alive));
     Ok(Endpoint::server(cfg, addr)?)
 }
@@ -78,7 +85,7 @@ fn finish(endpoint: Option<Endpoint>, local_bind: Option<SocketAddr>, conn: quin
         .map_err(|_| anyhow::anyhow!("TLS exporter failed"))?;
     let remote = conn.remote_address();
     let local_ip = conn.local_ip();
-    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, local_bind, conn }), peer_key, exporter, remote, local_ip, hops: Vec::new(), server_version: 3, host_cert, post_quantum })
+    Ok(Conn { inner: Inner::Quic(QuicConn { endpoint, local_bind, conn }), peer_key, exporter, remote, local_ip, trusted_ip: true, hops: Vec::new(), server_version: 3, host_cert, post_quantum })
 }
 
 /// `local`: the address to send from (`-b`/`-B`); any if `None`.
@@ -92,18 +99,22 @@ pub async fn connect(tls: Arc<rustls::ClientConfig>, addr: SocketAddr, local: Op
     let endpoint = Endpoint::client(bind)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport_config(false, None));
-    let conn = endpoint.connect_with(cfg, addr, crate::tls::SERVER_NAME)?.await?;
+    let conn = endpoint.connect_with(cfg, addr, crate::tls::SERVER_NAME)?.await.map_err(clean_err)?;
     finish(Some(endpoint), local, conn)
 }
 
 pub async fn accept(incoming: quinn::Incoming) -> Result<Conn> {
-    let conn = incoming.await.context("quic handshake failed")?;
+    let conn = incoming.await.map_err(|e| clean_err(format!("quic handshake failed: {e}")))?;
     finish(None, None, conn)
 }
 
 impl QuicConn {
+    pub fn remote_address(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
     pub async fn open_bi(&self) -> Result<(SendHalf, RecvHalf)> {
-        let (s, r) = self.conn.open_bi().await?;
+        let (s, r) = self.conn.open_bi().await.map_err(clean_err)?;
         Ok((Box::new(s), Box::new(r)))
     }
 
@@ -111,7 +122,7 @@ impl QuicConn {
         match self.conn.accept_bi().await {
             Ok((s, r)) => Some((Box::new(s), Box::new(r))),
             Err(e) => {
-                tracing::debug!("quic connection ended: {e}");
+                tracing::debug!("quic connection ended: {}", crate::proto::sanitize(&e.to_string(), 256));
                 None
             }
         }
@@ -122,14 +133,14 @@ impl QuicConn {
     }
 
     pub fn send_datagram(&self, data: bytes::Bytes) -> Result<()> {
-        self.conn.send_datagram(data).map_err(|e| anyhow::anyhow!("datagram send failed: {e}"))
+        self.conn.send_datagram(data).map_err(|e| clean_err(format!("datagram send failed: {e}")))
     }
 
     pub async fn recv_datagram(&self) -> Option<bytes::Bytes> {
         match self.conn.read_datagram().await {
             Ok(b) => Some(b),
             Err(e) => {
-                tracing::debug!("quic datagram ended: {e}");
+                tracing::debug!("quic datagram ended: {}", crate::proto::sanitize(&e.to_string(), 256));
                 None
             }
         }
@@ -171,9 +182,10 @@ impl QuicConn {
 #[tokio::test]
 async fn concurrent_handshakes_report_their_own_group() {
     use crate::{keys::Identity, tls};
+    use anyhow::Context;
 
     async fn pair(config: Arc<rustls::ServerConfig>) -> Result<(bool, bool)> {
-        let endpoint = server_endpoint(config, (Ipv4Addr::LOCALHOST, 0).into(), None)?;
+        let endpoint = server_endpoint(config, (Ipv4Addr::LOCALHOST, 0).into(), None, true)?;
         let client = Arc::new(tls::client_config(&Identity::generate())?);
         let incoming = async { accept(endpoint.accept().await.context("listener closed")?).await };
         let (c, s) = tokio::try_join!(connect(client, endpoint.local_addr()?, None), incoming)?;
@@ -192,7 +204,7 @@ async fn migrate_preserves_pinned_local_bind() {
     use crate::{keys::Identity, tls};
 
     let srv_cfg = Arc::new(tls::server_config(&Identity::generate(), None, false).unwrap());
-    let endpoint = server_endpoint(srv_cfg, (Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+    let endpoint = server_endpoint(srv_cfg, (Ipv4Addr::LOCALHOST, 0).into(), None, true).unwrap();
     let cli_cfg = Arc::new(tls::client_config(&Identity::generate()).unwrap());
     let local: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
     let incoming = async { accept(endpoint.accept().await.unwrap()).await };

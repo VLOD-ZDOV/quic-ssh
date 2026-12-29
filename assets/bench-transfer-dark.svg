@@ -19,17 +19,17 @@
 <line x1="64" y1="330" x2="736" y2="330" stroke="#383835" stroke-width="1"/>
 <path d="M 80.00 330.00 L 80.00 255.22 Q 80.00 251.22 84.00 251.22 L 120.00 251.22 Q 124.00 251.22 124.00 255.22 L 124.00 330.00 Z" fill="#d95926"/>
 <text x="102.00" y="243.22" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">66.2</text>
-<path d="M 126.00 330.00 L 126.00 232.61 Q 126.00 228.61 130.00 228.61 L 166.00 228.61 Q 170.00 228.61 170.00 232.61 L 170.00 330.00 Z" fill="#3987e5"/>
-<text x="148.00" y="220.61" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">85.2</text>
-<path d="M 172.00 330.00 L 172.00 239.75 Q 172.00 235.75 176.00 235.75 L 212.00 235.75 Q 216.00 235.75 216.00 239.75 L 216.00 330.00 Z" fill="#199e70"/>
-<text x="194.00" y="227.75" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">79.2</text>
+<path d="M 126.00 330.00 L 126.00 233.80 Q 126.00 229.80 130.00 229.80 L 166.00 229.80 Q 170.00 229.80 170.00 233.80 L 170.00 330.00 Z" fill="#3987e5"/>
+<text x="148.00" y="221.80" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">84.2</text>
+<path d="M 172.00 330.00 L 172.00 234.28 Q 172.00 230.28 176.00 230.28 L 212.00 230.28 Q 216.00 230.28 216.00 234.28 L 216.00 330.00 Z" fill="#199e70"/>
+<text x="194.00" y="222.28" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">83.8</text>
 <text x="148.00" y="352.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7" text-anchor="middle">upload, RTT 50 ms</text>
-<path d="M 248.00 330.00 L 248.00 321.62 Q 248.00 317.62 252.00 317.62 L 288.00 317.62 Q 292.00 317.62 292.00 321.62 L 292.00 330.00 Z" fill="#d95926"/>
-<text x="270.00" y="309.62" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">10.4</text>
-<path d="M 294.00 330.00 L 294.00 314.60 Q 294.00 310.60 298.00 310.60 L 334.00 310.60 Q 338.00 310.60 338.00 314.60 L 338.00 330.00 Z" fill="#3987e5"/>
-<text x="316.00" y="302.60" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">16.3</text>
-<path d="M 340.00 330.00 L 340.00 317.22 Q 340.00 313.22 344.00 313.22 L 380.00 313.22 Q 384.00 313.22 384.00 317.22 L 384.00 330.00 Z" fill="#199e70"/>
-<text x="362.00" y="305.22" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">14.1</text>
+<path d="M 248.00 330.00 L 248.00 321.15 Q 248.00 317.15 252.00 317.15 L 288.00 317.15 Q 292.00 317.15 292.00 321.15 L 292.00 330.00 Z" fill="#d95926"/>
+<text x="270.00" y="309.15" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">10.8</text>
+<path d="M 294.00 330.00 L 294.00 314.72 Q 294.00 310.72 298.00 310.72 L 334.00 310.72 Q 338.00 310.72 338.00 314.72 L 338.00 330.00 Z" fill="#3987e5"/>
+<text x="316.00" y="302.72" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">16.2</text>
+<path d="M 340.00 330.00 L 340.00 317.46 Q 340.00 313.46 344.00 313.46 L 380.00 313.46 Q 384.00 313.46 384.00 317.46 L 384.00 330.00 Z" fill="#199e70"/>
+<text x="362.00" y="305.46" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">13.9</text>
 <text x="316.00" y="352.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7" text-anchor="middle">upload, RTT 100 ms, 1% loss</text>
 <path d="M 416.00 330.00 L 416.00 270.93 Q 416.00 266.93 420.00 266.93 L 456.00 266.93 Q 460.00 266.93 460.00 270.93 L 460.00 330.00 Z" fill="#d95926"/>
 <text x="438.00" y="258.93" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">53</text>

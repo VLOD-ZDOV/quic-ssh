@@ -298,8 +298,14 @@ fn finish(result: Result<i32>) -> ! {
     let code = match result {
         Ok(code) => code,
         Err(e) => {
+            // Strip terminal escape/bidi control chars from untrusted peer errors
+            // while preserving intentional newlines/tabs in multi-line messages.
+            let msg: String = format!("{e:#}")
+                .chars()
+                .filter(|&c| c == '\n' || c == '\t' || !qsh::proto::hidden(c))
+                .collect();
             // Not eprintln: a closed stderr must not turn the code into a panic's.
-            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("qsh: {e:#}{}\n", hint(&e)));
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("qsh: {msg}{}\n", hint(&e)));
             255
         }
     };
@@ -1307,7 +1313,7 @@ async fn session_main(mut a: SshArgs, args: &[String]) -> Result<i32> {
         && !a.background
         && a.stdio_forward.is_none()
         && std::io::stdin().is_terminal();
-    let session_key = qsh::client::control::connection_hash(&target.host, target.port, &target.user);
+    let session_key = target.connection_hash();
     let (mut claim, mut left_behind, mut resumed) = (None, None, None);
     if restoring {
         let home = home_dir()?;
@@ -1704,23 +1710,11 @@ fn ssh_args(a: &SshArgs, target: &Target) -> Vec<String> {
     args
 }
 
-/// Finds OpenSSH's `tool` in PATH, skipping qsh itself (when qsh is
-/// installed as `ssh`, a plain lookup would find qsh again).
-fn find_openssh(tool: &str) -> Result<PathBuf> {
-    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let file = if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(&file))
-        .find(|c| c.is_file() && c.canonicalize().ok() != me)
-        .with_context(|| format!("OpenSSH's {tool} was not found in PATH"))
-}
-
 /// `--full`: replaces this process with OpenSSH's `tool` (ssh or scp); on
 /// Windows, runs it and passes on its exit code.
 fn exec_openssh(tool: &str, args: Vec<String>, reason: &str) -> Result<i32> {
     tracing::info!("using {tool}: {reason}");
-    let program = find_openssh(tool)?;
+    let program = client::find_openssh(tool)?;
     let mut cmd = std::process::Command::new(&program);
     cmd.args(args);
     #[cfg(not(unix))]

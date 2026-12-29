@@ -3,6 +3,7 @@
 //! a reconnecting client gets the output it missed.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,10 +82,21 @@ enum Input {
     Resize { cols: u16, rows: u16 },
 }
 
+/// Security context carried by a persistent session or `-N` hold across
+/// `Hello::Resume`: resuming must stay within the same chroot and cannot
+/// bypass TOTP or `totp_valid_for` expiry.
+#[derive(Clone, Debug)]
+pub struct ResumePolicy {
+    pub totp_verified: bool,
+    pub code_expires: Option<tokio::time::Instant>,
+    pub chroot: Option<PathBuf>,
+}
+
 /// What `-N` comes back to: a token and nothing else, no program to keep.
 struct Hold {
     uid: u32,
     restrictions: Restrictions,
+    policy: ResumePolicy,
     /// Bumped on every attach, so an older attachment knows it was replaced.
     generation: u64,
     /// Since when nobody is attached.
@@ -97,6 +109,7 @@ struct Detachable {
     agent: Option<Arc<super::agent::Relay>>,
     /// What the key that started the session was allowed; resuming needs the same.
     restrictions: Restrictions,
+    policy: Mutex<ResumePolicy>,
     input: mpsc::UnboundedSender<Input>,
     pending_input: AtomicUsize,
     /// Signals that input was written, or output sent to the client.
@@ -183,23 +196,51 @@ impl Sessions {
     }
 
     /// The forwarded agent's socket of a session, for the same user with
-    /// the same restrictions (as a resume needs).
+    /// the same restrictions and chroot (as a resume needs).
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn agent(&self, token: &[u8], uid: u32, restrictions: &Restrictions) -> Option<Arc<super::agent::Relay>> {
+    pub fn agent(&self, token: &[u8], uid: u32, restrictions: &Restrictions, chroot: &Option<PathBuf>) -> Option<Arc<super::agent::Relay>> {
         let token = Token::try_from(token).ok()?;
         let map = self.map.lock().unwrap();
-        let sess = map.sessions.get(&token).filter(|s| s.uid == uid && &s.restrictions == restrictions)?;
+        let sess = map
+            .sessions
+            .get(&token)
+            .filter(|s| s.uid == uid && &s.restrictions == restrictions && &s.policy.lock().unwrap().chroot == chroot)?;
         sess.agent.clone()
     }
 
-    /// Whether `token` is a live session of user `uid` with matching key
-    /// restrictions (so a restricted key's token cannot skip 2FA for another key).
-    pub fn owns(&self, token: &[u8], uid: u32, restrictions: &Restrictions) -> bool {
-        let Ok(token) = Token::try_from(token) else { return false };
+    /// Returns the stored [`ResumePolicy`] if `token` is a live session or hold
+    /// of user `uid` with matching key restrictions and `chroot_directory`.
+    pub fn resume_policy(&self, token: &[u8], uid: u32, restrictions: &Restrictions, chroot: &Option<PathBuf>) -> Option<ResumePolicy> {
+        let token = Token::try_from(token).ok()?;
         let mut map = self.map.lock().unwrap();
         self.drop_old_holds(&mut map);
-        map.sessions.get(&token).is_some_and(|s| s.uid == uid && &s.restrictions == restrictions)
-            || map.holds.get(&token).is_some_and(|h| h.uid == uid && &h.restrictions == restrictions)
+        if let Some(s) = map.sessions.get(&token) {
+            let p = s.policy.lock().unwrap().clone();
+            if s.uid == uid && &s.restrictions == restrictions && &p.chroot == chroot {
+                return Some(p);
+            }
+        }
+        if let Some(h) = map.holds.get(&token) {
+            if h.uid == uid && &h.restrictions == restrictions && &h.policy.chroot == chroot {
+                return Some(h.policy.clone());
+            }
+        }
+        None
+    }
+
+    /// Updates stored TOTP status/expiry after a `Hello::Resume` re-verified TOTP.
+    pub fn refresh_totp(&self, token: &[u8], uid: u32, code_expires: Option<tokio::time::Instant>) {
+        let Ok(token) = Token::try_from(token) else { return };
+        let mut map = self.map.lock().unwrap();
+        if let Some(s) = map.sessions.get(&token).filter(|s| s.uid == uid) {
+            let mut p = s.policy.lock().unwrap();
+            p.totp_verified = true;
+            p.code_expires = code_expires;
+        }
+        if let Some(h) = map.holds.get_mut(&token).filter(|h| h.uid == uid) {
+            h.policy.totp_verified = true;
+            h.policy.code_expires = code_expires;
+        }
     }
 
     fn drop_old_holds(&self, map: &mut Map) {
@@ -207,7 +248,15 @@ impl Sessions {
     }
 
     /// Starts a hold (`-N`) and attaches to it.
-    pub async fn hold(&self, mut send: SendHalf, recv: RecvHalf, user: &User, restrictions: &Restrictions, closed: watch::Receiver<bool>) -> Result<()> {
+    pub async fn hold(
+        &self,
+        mut send: SendHalf,
+        recv: RecvHalf,
+        user: &User,
+        restrictions: &Restrictions,
+        policy: ResumePolicy,
+        closed: watch::Receiver<bool>,
+    ) -> Result<()> {
         if !self.enabled() {
             return write_msg(&mut send, &Reply::Err("sessions are turned off here (session_timeout)".into())).await;
         }
@@ -225,7 +274,7 @@ impl Sessions {
             }
             let room = !full || oldest.is_some();
             if room {
-                map.holds.insert(token, Hold { uid: user.uid, restrictions: restrictions.clone(), generation: 0, left_at: None });
+                map.holds.insert(token, Hold { uid: user.uid, restrictions: restrictions.clone(), policy, generation: 0, left_at: None });
             }
             room
         };
@@ -337,12 +386,14 @@ impl Sessions {
     }
 
     /// Starts a terminal session that can be resumed, and attaches `send`/`recv` to it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         self: &Arc<Self>,
         mut send: SendHalf,
         recv: RecvHalf,
         user: &User,
         restrictions: &Restrictions,
+        policy: ResumePolicy,
         mut session: Session,
         closed: watch::Receiver<bool>,
     ) -> Result<()> {
@@ -371,6 +422,7 @@ impl Sessions {
             uid: user.uid,
             agent: session.agent.take(),
             restrictions: restrictions.clone(),
+            policy: Mutex::new(policy),
             input: input_tx,
             pending_input: AtomicUsize::new(0),
             input_taken: Notify::new(),
@@ -509,11 +561,14 @@ impl Sessions {
                 // A hold left longer than session_timeout ago is gone, even
                 // if nothing has swept it out yet.
                 self.drop_old_holds(&mut map);
-                map.holds.get_mut(&token).filter(|h| h.uid == user.uid && &h.restrictions == restrictions).map(|h| {
-                h.generation += 1;
-                h.left_at = None;
-                h.generation
-            })
+                map.holds
+                    .get_mut(&token)
+                    .filter(|h| h.uid == user.uid && &h.restrictions == restrictions && h.policy.chroot == user.chroot)
+                    .map(|h| {
+                        h.generation += 1;
+                        h.left_at = None;
+                        h.generation
+                    })
             };
             if let Some(generation) = hold {
                 info!("{}: held connection back", user.name);
@@ -522,7 +577,7 @@ impl Sessions {
         }
         let found = Token::try_from(token).ok().and_then(|t| self.map.lock().unwrap().sessions.get(&t).map(|s| (t, s.clone())));
         match found {
-            Some((token, sess)) if sess.uid == user.uid && &sess.restrictions == restrictions => {
+            Some((token, sess)) if sess.uid == user.uid && &sess.restrictions == restrictions && sess.policy.lock().unwrap().chroot == user.chroot => {
                 info!("{}: persistent session resumed", user.name);
                 self.attach(send, recv, token, sess, received, closed).await
             }

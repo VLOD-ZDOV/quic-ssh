@@ -2538,9 +2538,9 @@ fn forwards_survive_a_reconnect() {
     let _ = child.wait();
 }
 
-/// `totp_valid_for` limits what starts, not a forward the session has: a
-/// port stays usable as long as the connection, or the session across a
-/// reconnect, is there.
+/// `totp_valid_for` limits what starts, not a forward an already-connected
+/// session has; once `totp_valid_for` expires, a new `Hello::Resume` reconnect
+/// must re-verify TOTP instead of extending the expired TOTP window forever.
 #[test]
 fn forwards_outlive_the_one_time_code() {
     use qsh::totp;
@@ -2578,20 +2578,13 @@ fn forwards_outlive_the_one_time_code() {
     wait_for_output(&rx, &mut seen, "be2fore", 10);
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(through(), "hello", "the forward died with the one-time code");
-    lose_connection(&child, &rx, &mut seen);
-    // What is typed during an outage is lost, and a slow machine can lose
-    // the connection once more right after the first reconnect.
-    for _ in 0..30 {
-        stdin.write_all(b"echo af$((3+3))ter\n").unwrap();
-        while let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            seen.push_str(&chunk);
-        }
-        if seen.contains("af6ter") {
-            break;
-        }
-    }
-    assert!(seen.contains("af6ter"), "{seen}");
-    assert_eq!(through(), "hello", "the forward died with the one-time code after a reconnect");
+    // Drop the connection after totp_valid_for has expired: auto-reconnect
+    // (BatchMode) must be asked for a fresh one-time code, not silently resumed.
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGCONT).unwrap();
+    wait_for_output(&rx, &mut seen, "One-time code", 15);
     let _ = child.kill();
     let _ = child.wait();
 }

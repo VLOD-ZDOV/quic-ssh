@@ -167,6 +167,7 @@ async fn try_attach(path: &Path) -> Result<Conn> {
         exporter: [0; 32],
         remote,
         local_ip: None,
+        trusted_ip: true,
         hops: Vec::new(),
         server_version,
         host_cert: None,
@@ -349,11 +350,21 @@ pub fn can_listen(path: &Path) -> Result<()> {
 
 /// Gives the socket at `tmp` its real name. To be called with the lock held.
 fn publish(tmp: &Path, path: &Path, link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
     let in_use = || std::os::unix::net::UnixStream::connect(path).is_ok();
+    let ensure_socket = || -> Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_socket() => {
+                bail!("refusing to overwrite non-socket file {}", path.display());
+            }
+            _ => Ok(()),
+        }
+    };
     for attempt in 0..2 {
         match link(tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                ensure_socket()?;
                 if in_use() {
                     return Err(InUse.into());
                 }
@@ -364,6 +375,7 @@ fn publish(tmp: &Path, path: &Path, link: impl Fn(&Path, &Path) -> std::io::Resu
             // No hard links here: Android refuses them to apps (EACCES), some
             // filesystems have none (EPERM). The lock keeps this from racing.
             Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                ensure_socket()?;
                 if in_use() {
                     return Err(InUse.into());
                 }

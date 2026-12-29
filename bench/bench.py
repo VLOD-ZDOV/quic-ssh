@@ -140,7 +140,11 @@ class Bench:
             for tool, t in tools.items():
                 lat = [self.timed(t["exec"]) for _ in range(self.args.runs)]
                 dst = os.path.join(self.server_home, f"upload-{tool[:3]}")
-                copies = [self.timed(t["copy"](src, dst)) for _ in range(self.args.copy_runs)]
+                copies = []
+                for _ in range(self.args.copy_runs):
+                    if os.path.exists(dst):
+                        os.unlink(dst)
+                    copies.append(self.timed(t["copy"](src, dst)))
                 mbps = size_mib * 8 * 1.048576 / statistics.median(copies)
                 row = (name, tool, statistics.median(lat) * 1000, max(lat) * 1000, size_mib, mbps)
                 print(f"   {tool:11} connect+exec {row[2]:7.0f} ms (max {row[3]:5.0f})"
@@ -160,12 +164,21 @@ def main():
 
     if os.environ.get("QSH_BENCH_NS") != "1":
         env = dict(os.environ, QSH_BENCH_NS="1")
-        os.execvpe("unshare", ["unshare", "-c", "-n", "--keep-caps", sys.executable,
+        os.execvpe("unshare", ["unshare", "-m", "-c", "-n", "--keep-caps", sys.executable,
                                os.path.abspath(__file__), *sys.argv[1:]], env)
 
     sh("ip", "link", "set", "lo", "up")
     sh("ip", "link", "set", "lo", "mtu", "1500")  # realistic packet sizes
     with tempfile.TemporaryDirectory() as tmp:
+        # Inside an unprivileged user namespace root (uid 0) is unmapped, so
+        # /etc/ssh/ssh_config appears owned by overflowuid and fails qsh's
+        # strict trust check; shadow it with an empty private file in this mount ns.
+        if os.path.exists("/etc/ssh/ssh_config"):
+            empty_cfg = os.path.join(tmp, "empty_ssh_config")
+            with open(empty_cfg, "w"):
+                pass
+            os.chmod(empty_cfg, 0o600)
+            subprocess.run(["mount", "--bind", empty_cfg, "/etc/ssh/ssh_config"], stderr=subprocess.DEVNULL)
         b = Bench(args, tmp)
         b.start_servers()
         try:

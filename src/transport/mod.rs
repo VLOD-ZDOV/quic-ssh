@@ -127,6 +127,9 @@ pub struct Conn {
     remote: SocketAddr,
     /// The address the peer reached us at (server side), if known.
     local_ip: Option<std::net::IpAddr>,
+    /// False for connections arriving through a reverse proxy (`http_path`),
+    /// where `remote` is the proxy's loopback address rather than the client's.
+    trusted_ip: bool,
     /// Jump-host connections this one is tunnelled through (kept alive with it).
     hops: Vec<Arc<Conn>>,
     /// The peer's protocol version once logged in (3 for servers that do not say).
@@ -195,7 +198,16 @@ impl Conn {
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
-        self.remote
+        match &self.inner {
+            Inner::Quic(c) => c.remote_address(),
+            _ => self.remote,
+        }
+    }
+
+    /// The client's verified source IP, or `None` when behind an HTTP reverse
+    /// proxy (`http_path`) where `remote_addr()` is only the loopback proxy.
+    pub fn client_ip(&self) -> Option<std::net::IpAddr> {
+        self.trusted_ip.then(|| self.remote_addr().ip().to_canonical())
     }
 
     /// Our address that the peer connected to (server side), if known.
@@ -253,6 +265,7 @@ impl Conn {
     }
 
     pub(crate) fn set_http_transport(&mut self, version: &'static str) {
+        self.trusted_ip = false;
         if let Inner::Tcp(conn) = &mut self.inner {
             conn.transport = version;
         }
@@ -663,7 +676,7 @@ pub struct Listener {
 
 /// A connection attempt whose handshake has not completed yet.
 pub enum Incoming {
-    Http(tokio::io::DuplexStream, SocketAddr, Arc<rustls::ServerConfig>, std::net::IpAddr),
+    Http(https::HttpStream, SocketAddr, Arc<rustls::ServerConfig>, std::net::IpAddr),
     Quic(Box<quinn::Incoming>),
     Tcp(tokio::net::TcpStream, SocketAddr, Arc<rustls::ServerConfig>, Option<Alive>),
 }
@@ -675,13 +688,19 @@ impl Listener {
         Ok(Listener { http, quic: None, tcp: None, tls, alive: None })
     }
 
-    pub async fn bind(addr: SocketAddr, tls: rustls::ServerConfig, tcp: bool, alive: Option<Alive>) -> Result<Listener> {
+    pub(crate) fn set_http_admit(&self, admit: https::AdmitFn) {
+        if let Some(http) = &self.http {
+            http.set_admit(admit);
+        }
+    }
+
+    pub async fn bind(addr: SocketAddr, tls: rustls::ServerConfig, tcp: bool, alive: Option<Alive>, allow_migration: bool) -> Result<Listener> {
         let tls = Arc::new(tls);
         // Port 0: TCP goes on whatever port UDP got so both share one number;
         // if that TCP port is taken, try another pair.
         let attempts = if addr.port() == 0 && tcp { 20 } else { 1 };
         for attempt in 1..=attempts {
-            let quic = match quic::server_endpoint(tls.clone(), addr, alive) {
+            let quic = match quic::server_endpoint(tls.clone(), addr, alive, allow_migration) {
                 Ok(q) => Some(q),
                 // A system without the UDP socket options QUIC needs (Wine,
                 // say): TLS over TCP still serves. A taken port is an error.

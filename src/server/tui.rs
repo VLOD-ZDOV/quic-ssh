@@ -632,19 +632,19 @@ impl App {
                 self.tab = TABS[(i + TABS.len() - 1) % TABS.len()].0;
                 self.selected = 0;
             }
-            KeyCode::Char('1') if self.tab != Tab::Matches => {
+            KeyCode::Char('1') => {
                 self.tab = Tab::Network;
                 self.selected = 0;
             }
-            KeyCode::Char('2') if self.tab != Tab::Matches => {
+            KeyCode::Char('2') => {
                 self.tab = Tab::Auth;
                 self.selected = 0;
             }
-            KeyCode::Char('3') if self.tab != Tab::Matches => {
+            KeyCode::Char('3') => {
                 self.tab = Tab::Sessions;
                 self.selected = 0;
             }
-            KeyCode::Char('4') if self.tab != Tab::Matches => {
+            KeyCode::Char('4') => {
                 self.tab = Tab::Matches;
                 self.selected = 0;
             }
@@ -695,9 +695,20 @@ impl App {
                                 self.mode = Mode::EditText { key: f.key, buf: self.get_value(f.key) };
                                 self.error = None;
                             }
+                            FieldKind::Text if matches!(k.code, KeyCode::Left | KeyCode::Right) => {
+                                let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
+                                let next = if k.code == KeyCode::Right { (i + 1) % TABS.len() } else { (i + TABS.len() - 1) % TABS.len() };
+                                self.tab = TABS[next].0;
+                                self.selected = 0;
+                            }
                             _ => {}
                         }
                     }
+                } else if matches!(k.code, KeyCode::Left | KeyCode::Right) {
+                    let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
+                    let next = if k.code == KeyCode::Right { (i + 1) % TABS.len() } else { (i + TABS.len() - 1) % TABS.len() };
+                    self.tab = TABS[next].0;
+                    self.selected = 0;
                 } else if self.tab == Tab::Matches && k.code == KeyCode::Enter {
                     if let Some(m) = self.cfg.matches.get(self.selected).cloned() {
                         self.mode = Mode::EditMatch { index: Some(self.selected), block: Box::new(m), focus: 0, editing_text: None };
@@ -719,17 +730,17 @@ impl App {
                     self.dirty = true;
                 }
             }
-            // Quick per-user presets on the Per-User tab.
-            KeyCode::Char('1') if self.tab == Tab::Matches => {
+            // Quick per-user presets on the Per-User tab (letters so 1-5 always switch tabs).
+            KeyCode::Char('f') if self.tab == Tab::Matches => {
                 self.mode = Mode::EditMatch { index: None, block: Box::new(preset_sftp_jail()), focus: 0, editing_text: None };
             }
-            KeyCode::Char('2') if self.tab == Tab::Matches => {
+            KeyCode::Char('t') if self.tab == Tab::Matches => {
                 self.mode = Mode::EditMatch { index: None, block: Box::new(preset_totp_admin()), focus: 0, editing_text: None };
             }
-            KeyCode::Char('3') if self.tab == Tab::Matches => {
+            KeyCode::Char('n') if self.tab == Tab::Matches => {
                 self.mode = Mode::EditMatch { index: None, block: Box::new(preset_tunnel_only()), focus: 0, editing_text: None };
             }
-            KeyCode::Char('4') if self.tab == Tab::Matches => {
+            KeyCode::Char('b') if self.tab == Tab::Matches => {
                 self.mode = Mode::EditMatch { index: None, block: Box::new(preset_block()), focus: 0, editing_text: None };
             }
             _ => {}
@@ -910,12 +921,12 @@ impl App {
             }
         } else if self.tab == Tab::Matches {
             lines.push(Line::styled("Quick presets (press key):", Style::new().fg(Color::Yellow).bold()));
-            lines.push(Line::raw("  1  SFTP-only jailed user (chroot + internal-sftp, no shell)"));
-            lines.push(Line::raw("  2  Admin with TOTP 2FA required"));
-            lines.push(Line::raw("  3  Tunnel-only user (no shell, TCP forwarding)"));
-            lines.push(Line::raw("  4  Block user or IP (refuse_connection)"));
+            lines.push(Line::raw("  f  SFTP-only jailed user (chroot + internal-sftp, no shell)"));
+            lines.push(Line::raw("  t  Admin with TOTP 2FA required"));
+            lines.push(Line::raw("  n  Tunnel-only user (no shell/files, TCP forwarding only)"));
+            lines.push(Line::raw("  b  Block user or IP (refuse_connection)"));
             lines.push(Line::raw(""));
-            lines.push(Line::styled("a custom rule · ⏎/e edit · d delete", Style::new().fg(Color::Gray)));
+            lines.push(Line::styled("a custom rule · ⏎/e edit · d delete · 1-5/←→ tabs", Style::new().fg(Color::Gray)));
         } else if self.tab == Tab::Audit {
             lines.push(Line::styled("Security overview:", Style::new().fg(Color::Yellow).bold()));
             lines.push(Line::raw("Every warning updates live as you change settings. Fix red ✗ DANGER items before saving."));
@@ -1035,8 +1046,12 @@ fn preset_totp_admin() -> MatchBlock {
 fn preset_tunnel_only() -> MatchBlock {
     MatchBlock {
         user: Some(vec!["tunnel".into()]),
+        force_command: Some("/usr/sbin/nologin".into()),
         permit_tty: Some(false),
         allow_tcp_forwarding: Some(Forwarding::All),
+        allow_stream_local_forwarding: Some(Forwarding::No),
+        allow_agent_forwarding: Some(false),
+        x11_forwarding: Some(false),
         ..MatchBlock::default()
     }
 }
@@ -1379,8 +1394,16 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         let screen = render(&mut app, 110, 26);
         assert!(screen.contains("SFTP-only jailed user"), "{screen}");
-        // Tiny terminal with popup open must not panic and must scroll to focused match field.
+        // Digit 1 on Per-User tab must still switch back to Network, and Left/Right navigate tabs.
         app.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Network);
+        app.on_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Matches);
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Sessions);
+        app.on_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        // Tiny terminal with popup open must not panic and must scroll to focused match field.
+        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
         for _ in 0..19 {
             app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
@@ -1431,5 +1454,16 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
         assert!(app.cfg.http_path.is_none());
         assert_eq!(app.cfg.listen, ServerConfig::default().listen);
+    }
+
+    #[test]
+    fn tunnel_only_preset_blocks_exec_files_agent_x11_and_streamlocal() {
+        let p = preset_tunnel_only();
+        assert!(p.force_command.is_some());
+        assert_eq!(p.permit_tty, Some(false));
+        assert_eq!(p.allow_tcp_forwarding, Some(Forwarding::All));
+        assert_eq!(p.allow_stream_local_forwarding, Some(Forwarding::No));
+        assert_eq!(p.allow_agent_forwarding, Some(false));
+        assert_eq!(p.x11_forwarding, Some(false));
     }
 }

@@ -731,7 +731,7 @@ pub async fn hold(mut conn: Arc<Conn>, reconnect: Option<Reconnect>, forwarder: 
                 res = resume(&reconnect, &token, 0) => match res {
                     Ok(x) => break x,
                     Err(ResumeError::Gone(e)) => {
-                        eprintln!("qsh: {e}");
+                        eprintln!("qsh: {}", crate::proto::sanitize(&e.to_string(), 256));
                         return Ok(255);
                     }
                     Err(ResumeError::Retry(e)) => {
@@ -739,11 +739,15 @@ pub async fn hold(mut conn: Arc<Conn>, reconnect: Option<Reconnect>, forwarder: 
                         // No terminal to give up from (`~.`): past the time a
                         // server keeps a session by default, it is gone.
                         if waiting.since.elapsed() >= HOLD_GIVE_UP {
-                            eprintln!("qsh: giving up: no connection for {} s ({e:#})", HOLD_GIVE_UP.as_secs());
+                            eprintln!(
+                                "qsh: giving up: no connection for {} s ({})",
+                                HOLD_GIVE_UP.as_secs(),
+                                crate::proto::sanitize(&format!("{e:#}"), 256)
+                            );
                             return Ok(255);
                         }
                         if let Some(text) = waiting.note(&e, delay) {
-                            eprintln!("{text}");
+                            eprintln!("{}", crate::proto::sanitize(&text, 256));
                         }
                         tokio::select! {
                             () = tokio::time::sleep(delay) => {}

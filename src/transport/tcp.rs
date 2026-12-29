@@ -30,6 +30,10 @@ pub struct TcpConn {
     /// How many streams opened by the peer may wait to be accepted; more are
     /// reset (few before login, see [`super::PREAUTH_STREAMS`]).
     queue: Arc<AtomicUsize>,
+    /// Whether the peer has logged in (always true on client side). Before
+    /// login, opening more than `PREAUTH_STREAMS` streams closes the connection
+    /// instead of letting yamux buffer reset streams under backpressure.
+    authed: Arc<AtomicBool>,
     /// Streams we may still open. yamux ends the whole connection when the
     /// peer has more streams than it allows, so opens beyond this wait, as
     /// in QUIC.
@@ -151,7 +155,7 @@ impl AsyncWrite for Opened {
 /// Runs the yamux connection in a background task. All stream I/O (including
 /// window updates) is driven here, so streams may write without reading.
 /// The connection closes on `Cmd::Close` or when the `TcpConn` is dropped.
-fn start<T>(socket: T, mode: Mode, queue: Arc<AtomicUsize>) -> (mpsc::Sender<Cmd>, mpsc::Receiver<yamux::Stream>, watch::Receiver<bool>)
+fn start<T>(socket: T, mode: Mode, queue: Arc<AtomicUsize>, authed: Arc<AtomicBool>) -> (mpsc::Sender<Cmd>, mpsc::Receiver<yamux::Stream>, watch::Receiver<bool>)
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -161,17 +165,14 @@ where
     let (alive_tx, alive_rx) = watch::channel(true);
     tokio::spawn(async move {
         let mut opens: VecDeque<oneshot::Sender<_>> = VecDeque::new();
-        let mut closing = false;
-        futures::future::poll_fn(|cx| {
-            while !closing {
+        let mut preauth_opened: usize = 0;
+        let needs_close = futures::future::poll_fn(|cx| {
+            loop {
                 match cmd_rx.poll_recv(cx) {
                     Poll::Ready(Some(Cmd::Open(tx))) => opens.push_back(tx),
-                    Poll::Ready(Some(Cmd::Close)) | Poll::Ready(None) => closing = true,
+                    Poll::Ready(Some(Cmd::Close)) | Poll::Ready(None) => return Poll::Ready(true),
                     Poll::Pending => break,
                 }
-            }
-            if closing {
-                return conn.poll_close(cx).map(|_| ());
             }
             while !opens.is_empty() {
                 match conn.poll_new_outbound(cx) {
@@ -183,9 +184,16 @@ where
             }
             loop {
                 match conn.poll_next_inbound(cx) {
-                    // A full queue means the peer opens streams faster than we
-                    // serve them; dropping the stream resets it.
                     Poll::Ready(Some(Ok(stream))) => {
+                        if !authed.load(Ordering::Acquire) {
+                            preauth_opened += 1;
+                            if preauth_opened > super::PREAUTH_STREAMS as usize {
+                                tracing::debug!("yamux pre-auth stream limit exceeded, closing");
+                                return Poll::Ready(false);
+                            }
+                        }
+                        // A full queue means the peer opens streams faster than we
+                        // serve them; dropping the stream resets it.
                         let waiting = in_tx.max_capacity() - in_tx.capacity();
                         if waiting < queue.load(Ordering::Relaxed) {
                             drop(in_tx.try_send(stream));
@@ -193,14 +201,22 @@ where
                     }
                     Poll::Ready(Some(Err(e))) => {
                         tracing::debug!("yamux connection error: {e}");
-                        return Poll::Ready(());
+                        return Poll::Ready(false);
                     }
-                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Ready(None) => return Poll::Ready(false),
                     Poll::Pending => return Poll::Pending,
                 }
             }
         })
         .await;
+        if needs_close {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                futures::future::poll_fn(|cx| conn.poll_close(cx)),
+            )
+            .await;
+        }
+        drop(conn);
         let _ = alive_tx.send(false);
     });
     (cmd_tx, in_rx, alive_rx)
@@ -225,9 +241,11 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (peer_key, host_cert, exporter, post_quantum) = info;
-    let limit = if matches!(mode, Mode::Server) { super::PREAUTH_STREAMS } else { super::MAX_STREAMS };
+    let is_server = matches!(mode, Mode::Server);
+    let limit = if is_server { super::PREAUTH_STREAMS } else { super::MAX_STREAMS };
     let queue = Arc::new(AtomicUsize::new(limit as usize));
-    let (cmds, incoming, alive) = start(socket, mode, queue.clone());
+    let authed = Arc::new(AtomicBool::new(!is_server));
+    let (cmds, incoming, alive) = start(socket, mode, queue.clone(), authed.clone());
     Conn {
         inner: Inner::Tcp(TcpConn {
             transport: "tcp",
@@ -235,6 +253,7 @@ where
             incoming: Mutex::new(incoming),
             alive,
             queue,
+            authed,
             opens: Arc::new(Semaphore::new(OLD_PEER_STREAMS)),
             raised: AtomicBool::new(false),
         }),
@@ -242,6 +261,7 @@ where
         exporter,
         remote,
         local_ip,
+        trusted_ip: true,
         hops: Vec::new(),
         server_version: 3,
         host_cert,
@@ -351,6 +371,7 @@ impl TcpConn {
     }
 
     pub fn logged_in(&self) {
+        self.authed.store(true, Ordering::Release);
         self.queue.store(super::MAX_STREAMS as usize, Ordering::Relaxed);
     }
 
