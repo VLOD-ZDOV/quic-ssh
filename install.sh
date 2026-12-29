@@ -297,20 +297,23 @@ if { [ "$(id -u)" = 0 ] || [ -n "$sudo_bin" ]; } && dir_root_safe "$bin"; then
 else
     sys=no
 fi
-if [ "$plat" = macos ] && [ "$what" = server ] && [ "$root" != none ]; then
+svc_dir=
+[ "$plat" = macos ] && svc_dir=/Library/qsh
+[ "$plat" = linux ] && svc_dir=/usr/lib/qsh
+if [ -n "$svc_dir" ] && [ "$what" = server ] && [ "$root" != none ]; then
     if [ "$sys" = no ] && [ "$service" = yes ] && [ -z "${QSH_BIN_DIR:-}" ]; then
-        # On macOS, /usr/local/bin is often user-owned (Homebrew). Put the
-        # launchd daemon binary in a root-only directory so non-root users
-        # cannot replace what launchd runs as root.
-        $root install -d -o 0 -g 0 -m755 /Library/qsh
-        $root install -o 0 -g 0 -m755 "$dist/qshd" /Library/qsh/qshd
-        if dir_root_safe /Library/qsh; then
-            qshd=/Library/qsh/qshd
+        # /usr/local/bin is often user-owned (Homebrew on macOS) or group-writable
+        # (Debian/Ubuntu staff, CI runners). Put the root service binary in a
+        # root-only directory so non-root users cannot replace it.
+        $root install -d -o 0 -g 0 -m755 "$svc_dir"
+        $root install -o 0 -g 0 -m755 "$dist/qshd" "$svc_dir/qshd"
+        if dir_root_safe "$svc_dir"; then
+            qshd=$svc_dir/qshd
             sys=yes
             say "Installed root service binary to $qshd"
         fi
-    elif [ "$update" = yes ] && [ -x /Library/qsh/qshd ] && dir_root_safe /Library/qsh; then
-        $root install -o 0 -g 0 -m755 "$dist/qshd" /Library/qsh/qshd
+    elif [ "$update" = yes ] && [ -x "$svc_dir/qshd" ] && dir_root_safe "$svc_dir"; then
+        $root install -o 0 -g 0 -m755 "$dist/qshd" "$svc_dir/qshd"
     fi
 fi
 # Units from before KillMode=process: a restart would end tmux and other
@@ -351,6 +354,7 @@ service_linux() {
         as_root systemctl restart qshd
         say "qshd runs as a system service (every user can log in): systemctl status qshd"
     else
+        [ "$(id -u)" = 0 ] && die "a system service needs a root-owned directory; $bin is not root-only"
         put_unit "$dist/contrib/qshd-user.service" "$HOME/.config/systemd/user/qshd.service"
         systemctl --user daemon-reload
         systemctl --user enable --quiet qshd
