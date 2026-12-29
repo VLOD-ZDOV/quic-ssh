@@ -11,9 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 qsh = { path = ".." }
 postcard = { version = "1", features = ["use-std"] }
-ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std"] }
+ssh-key = { version = "0.7", default-features = false, features = ["ed25519", "std"] }
 tempfile = "3"
-vt100 = "0.16"
+vt100 = "0.18"
 
 # Not part of the main crate's build.
 [workspace]

@@ -200,13 +200,17 @@ pub struct Predictor {
     csi: Vec<u8>,
 }
 
+fn nz(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n).expect("terminal dimension must be non-zero")
+}
+
 impl Predictor {
     pub fn new(mode: Mode, rows: u16, cols: u16) -> Predictor {
         // An unusable size predicts nothing: the smallest screen will do until a resize.
         let (r, c) = if usable_size(rows, cols) { (rows, cols) } else { (MIN_ROWS, MIN_COLS) };
         Predictor {
             mode,
-            screen: vt100::Parser::new_with_callbacks(r, c, 0, Watch::default()),
+            screen: vt100::Parser::new_with_callbacks(nz(r), nz(c), 0, Watch::default()),
             pending: VecDeque::new(),
             drawn: 0,
             epoch: 1,
@@ -265,7 +269,7 @@ impl Predictor {
         let (_, cols) = screen.size();
         // The second half of a wide character looks empty, but drawing there
         // would destroy the character.
-        col + 1 < cols
+        col + 1 < cols.get()
             && !screen.inverse()
             && screen
                 .cell(row, col)
@@ -463,18 +467,19 @@ impl Predictor {
     pub fn resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
         let mut out = Vec::new();
         let active = usable_size(rows, cols);
-        if active == self.active && (!active || self.screen.screen().size() == (rows, cols)) {
+        let (cur_rows, cur_cols) = self.screen.screen().size();
+        if active == self.active && (!active || (cur_rows.get(), cur_cols.get()) == (rows, cols)) {
             return out;
         }
         self.erase(&mut out);
         if active && !self.active {
             // What the screen showed meanwhile is unknown: start from a blank one.
-            self.screen = vt100::Parser::new_with_callbacks(rows, cols, 0, Watch::default());
+            self.screen = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, Watch::default());
             self.parse = Parse::Ground;
             // Not to be trusted until the next full redraw.
             self.trusted = false;
         } else if active {
-            self.screen.screen_mut().set_size(rows, cols);
+            self.screen.screen_mut().set_size(nz(rows), nz(cols));
         }
         self.active = active;
         self.pending.clear();
@@ -507,8 +512,8 @@ mod tests {
         let Some((&first, rest)) = data.split_first() else { return };
         let (rows, cols) = (24, 20 + (first % 100) as u16);
         let mut p = Predictor::new(if first & 1 == 0 { Mode::Always } else { Mode::Auto }, rows, cols);
-        let mut term = vt100::Parser::new(rows, cols, 0);
-        let mut server = vt100::Parser::new(rows, cols, 0);
+        let mut term = vt100::Parser::new(nz(rows), nz(cols), 0);
+        let mut server = vt100::Parser::new(nz(rows), nz(cols), 0);
         let mut now = Instant::now();
         for chunk in rest.chunks(17) {
             let (&tag, body) = chunk.split_first().unwrap();
@@ -544,7 +549,7 @@ mod tests {
 
     impl Harness {
         fn new(mode: Mode) -> Harness {
-            Harness { p: Predictor::new(mode, 24, 80), term: vt100::Parser::new(24, 80, 0), server: vt100::Parser::new(24, 80, 0), now: Instant::now() }
+            Harness { p: Predictor::new(mode, 24, 80), term: vt100::Parser::new(nz(24), nz(80), 0), server: vt100::Parser::new(nz(24), nz(80), 0), now: Instant::now() }
         }
 
         fn key(&mut self, s: &str) {
@@ -677,7 +682,7 @@ mod tests {
         h.same_as_server();
     }
 
-    /// Output the emulator does not model (REP, insert mode) stops
+    /// Output the emulator does not model (insert mode) stops
     /// predictions until the screen is redrawn.
     #[test]
     fn unmodelled_output() {
@@ -685,9 +690,9 @@ mod tests {
         h.server("$ ");
         h.key("a");
         h.server("a");
-        h.server("\x1b[5b");
+        h.server("\x1b[4h");
         h.key("b");
-        assert_eq!(h.line(), "$ a", "after REP the cursor position is unknown");
+        assert_eq!(h.line(), "$ a", "after insert mode the screen state is unknown");
         h.server("\x1b[2J\x1b[H$ ");
         h.key("c");
         h.server("c");
@@ -781,8 +786,8 @@ mod tests {
                 // Narrow terminals, down to sizes that switch prediction off.
                 let cols = [MIN_COLS, 21, 25, 3, 0][rnd(5) as usize];
                 h.p.resize(24, cols);
-                h.term = vt100::Parser::new(24, cols.max(MIN_COLS), 0);
-                h.server = vt100::Parser::new(24, cols.max(MIN_COLS), 0);
+                h.term = vt100::Parser::new(nz(24), nz(cols.max(MIN_COLS)), 0);
+                h.server = vt100::Parser::new(nz(24), nz(cols.max(MIN_COLS)), 0);
             }
             let mut typed: Vec<u8> = Vec::new();
             for _ in 0..60 {

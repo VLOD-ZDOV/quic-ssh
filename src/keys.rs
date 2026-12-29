@@ -123,7 +123,8 @@ impl Identity {
 
     /// The key as an OpenSSH private key (for `ssh-add`-style use).
     pub fn to_private_key(&self, comment: &str) -> Result<PrivateKey> {
-        Ok(PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from(&self.signing)), comment)?)
+        let kp = Ed25519Keypair::from(ssh_key::private::Ed25519PrivateKey::from_bytes(&self.signing.to_bytes()));
+        Ok(PrivateKey::new(KeypairData::Ed25519(kp), comment)?)
     }
 
     /// Writes the key in OpenSSH format (mode 0600) plus a `.pub` file next to it.
@@ -132,7 +133,7 @@ impl Identity {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             create_private_dir(dir)?;
         }
-        let kp = Ed25519Keypair::from(&self.signing);
+        let kp = Ed25519Keypair::from(ssh_key::private::Ed25519PrivateKey::from_bytes(&self.signing.to_bytes()));
         let key = PrivateKey::new(KeypairData::Ed25519(kp), comment)?;
         let text = key.to_openssh(LineEnding::LF)?;
         let mut f = crate::platform::create_private(path).with_context(|| format!("cannot create {}", path.display()))?;
@@ -326,11 +327,14 @@ pub fn verify_ssh_signature(key: &KeyData, data: &[u8], sig: &ssh_key::Signature
     if let KeyData::Rsa(rsa_pub) = key {
         use rsa::signature::Verifier;
         let to_uint = |m: &ssh_key::Mpint| -> Result<rsa::BoxedUint> {
-            let b = m.as_positive_bytes().context("invalid RSA public key component")?;
+            let b = m.as_bytes();
+            if b.is_empty() {
+                bail!("invalid RSA public key component");
+            }
             rsa::BoxedUint::from_be_slice(b, (b.len() as u32).saturating_mul(8))
                 .map_err(|e| anyhow::anyhow!("invalid RSA public key component: {e}"))
         };
-        let pub_key = rsa::PublicKey::new(to_uint(&rsa_pub.n)?, to_uint(&rsa_pub.e)?)?;
+        let pub_key = rsa::PublicKey::new(to_uint(rsa_pub.n())?, to_uint(rsa_pub.e())?)?;
         let rsa_sig = rsa::pkcs1v15::Signature::try_from(sig.as_bytes())?;
         return match sig.algorithm() {
             ssh_key::Algorithm::Rsa { hash: Some(HashAlg::Sha512) } => {
@@ -360,13 +364,16 @@ pub(crate) fn bit_length(bytes: &[u8]) -> usize {
 /// CAs on the server, host CAs on the client.
 pub fn key_allowed(key: &KeyData) -> Result<()> {
     if let KeyData::Rsa(rsa) = key {
-        let bits = rsa.n.as_positive_bytes().map(bit_length).unwrap_or(0);
+        let bits = bit_length(rsa.n().as_bytes());
         if bits < MIN_RSA_BITS {
             bail!("RSA key too small ({bits} bits, at least {MIN_RSA_BITS} needed)");
         }
     }
     if matches!(key, KeyData::Dsa(_)) {
         bail!("DSA keys are not accepted");
+    }
+    if key.is_certificate() {
+        bail!("certificate is not a raw public key");
     }
     Ok(())
 }

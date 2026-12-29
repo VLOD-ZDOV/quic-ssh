@@ -87,11 +87,15 @@ fn shadow_locked(shadow: &str, name: &str) -> bool {
         .map(|l| l.split(':').collect::<Vec<_>>())
         .find(|f| f.first() == Some(&name))
         .and_then(|f| f.get(1).copied())
-        .is_some_and(|h| h.starts_with('!') || h == "*" || h.starts_with("*LK*"))
+        // Bare `!`/`!!` (fresh `useradd`) and `*` (key-only accounts) mean no
+        // password is set; `!` followed by a hash/marker (`passwd -l`,
+        // `usermod -L`) or `*LK*` means the account was explicitly locked.
+        .is_some_and(|h| (h.starts_with('!') && !h.trim_start_matches('!').is_empty()) || h.starts_with("*LK*"))
 }
 
-/// Whether `name` is locked in `/etc/shadow` (`!`, `*`, `*LK*`), checked when
-/// `use_pam = false` so locked accounts cannot still log in with SSH keys.
+/// Whether `name` was explicitly locked in `/etc/shadow` (`!<hash>`, `!*`,
+/// `*LK*`), checked when `use_pam = false` so locked accounts cannot still log
+/// in with SSH keys while passwordless key-only accounts (`!`, `!!`, `*`) work.
 #[cfg(target_os = "linux")]
 pub fn account_locked(name: &str) -> bool {
     let Ok(text) = std::fs::read_to_string("/etc/shadow") else { return false };
@@ -660,6 +664,30 @@ mod tests {
         assert!(!shadow_expired(shadow, "aged", 20037) && shadow_expired(shadow, "aged", 20038));
         assert!(shadow_password_expired(shadow, "now", 1), "must be changed first");
         assert!(!shadow_password_expired(shadow, "free", 90000) && !shadow_expired(shadow, "free", 90000));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shadow_lock_detection() {
+        let shadow = concat!(
+            "nopw:!:20000:0:99999:7:::\n",
+            "nopw2:!!:20000:0:99999:7:::\n",
+            "keyonly:*:20000:0:99999:7:::\n",
+            "normal:$6$salt$hash:20000:0:99999:7:::\n",
+            "locked:!$6$salt$hash:20000:0:99999:7:::\n",
+            "locked2:!!$6$salt$hash:20000:0:99999:7:::\n",
+            "locked_star:!*:20000:0:99999:7:::\n",
+            "locked_lk:*LK*:20000:0:99999:7:::\n",
+        );
+        assert!(!shadow_locked(shadow, "nopw"));
+        assert!(!shadow_locked(shadow, "nopw2"));
+        assert!(!shadow_locked(shadow, "keyonly"));
+        assert!(!shadow_locked(shadow, "normal"));
+        assert!(!shadow_locked(shadow, "missing"));
+        assert!(shadow_locked(shadow, "locked"));
+        assert!(shadow_locked(shadow, "locked2"));
+        assert!(shadow_locked(shadow, "locked_star"));
+        assert!(shadow_locked(shadow, "locked_lk"));
     }
 
     #[test]

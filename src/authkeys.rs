@@ -163,6 +163,9 @@ pub fn parse_line(line: &str) -> Result<Option<AuthorizedKey>> {
         split_options(line)?
     };
     let key = ssh_key::PublicKey::from_openssh(key_text).context("cannot parse key")?;
+    if key.key_data().is_certificate() {
+        bail!("certificates are not allowed as authorized_keys entries");
+    }
     let mut entry = AuthorizedKey {
         key: key.key_data().clone(),
         restrictions: Restrictions::default(),
@@ -252,10 +255,15 @@ pub enum Offered {
 impl Offered {
     /// Parses an SSH wire-format public key or certificate.
     pub fn from_bytes(bytes: &[u8]) -> Result<Offered> {
-        match ssh_key::PublicKey::from_bytes(bytes) {
-            Ok(k) => Ok(Offered::Key(k.key_data().clone())),
-            Err(_) => Ok(Offered::Cert(Box::new(crate::keys::Cert::from_bytes(bytes).context("unknown key format")?))),
+        // Check certificates first: ssh-key 0.7 also parses certificates via PublicKey::from_bytes.
+        if let Ok(cert) = crate::keys::Cert::from_bytes(bytes) {
+            return Ok(Offered::Cert(Box::new(cert)));
         }
+        let k = ssh_key::PublicKey::from_bytes(bytes).context("unknown key format")?;
+        if k.key_data().is_certificate() {
+            bail!("malformed certificate");
+        }
+        Ok(Offered::Key(k.key_data().clone()))
     }
 
     /// The key that signs for this login.

@@ -105,12 +105,15 @@ impl Revoked {
                 continue;
             }
             // A certificate line (`id-cert.pub`) revokes the key in it, as in sshd.
-            let key = match ssh_key::PublicKey::from_openssh(line) {
-                Ok(key) => key.key_data().clone(),
-                Err(e) => match crate::keys::Cert::from_openssh(line) {
-                    Ok(cert) => cert.public_key().clone(),
-                    Err(_) => return Err(e).with_context(|| format!("line {}: not a public key", n + 1)),
-                },
+            let key = if let Ok(cert) = crate::keys::Cert::from_openssh(line) {
+                cert.public_key().clone()
+            } else {
+                let key = ssh_key::PublicKey::from_openssh(line)
+                    .with_context(|| format!("line {}: not a public key", n + 1))?;
+                if key.key_data().is_certificate() {
+                    bail!("line {}: malformed certificate", n + 1);
+                }
+                key.key_data().clone()
             };
             out.keys.insert(blob(&key));
         }

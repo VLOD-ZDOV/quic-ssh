@@ -3397,7 +3397,11 @@ fn typing_is_predicted_on_a_slow_link() {
         .unwrap();
     let mut master = std::fs::File::from(pty.master);
     nix::fcntl::fcntl(&master, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
-    let mut screen = vt100::Parser::new(24, 80, 0);
+    let mut screen = vt100::Parser::new(
+        std::num::NonZeroU16::new(24).unwrap(),
+        std::num::NonZeroU16::new(80).unwrap(),
+        0,
+    );
     let read_until = |master: &mut std::fs::File, screen: &mut vt100::Parser, what: &dyn Fn(&str) -> bool, secs: f64| {
         let deadline = Instant::now() + Duration::from_secs_f64(secs);
         loop {

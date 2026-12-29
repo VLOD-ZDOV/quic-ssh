@@ -132,8 +132,10 @@ impl Keyring {
                     continue;
                 }
                 if let Ok(pk) = ssh_key::PublicKey::from_openssh(text.trim()) {
-                    if let Ok(blob) = pk.to_bytes() {
-                        wanted.insert(blob);
+                    if !pk.key_data().is_certificate() {
+                        if let Ok(blob) = pk.to_bytes() {
+                            wanted.insert(blob);
+                        }
                     }
                     continue;
                 }
@@ -145,8 +147,10 @@ impl Keyring {
                 pub_os.push(".pub");
                 if let Ok(text) = std::fs::read_to_string(PathBuf::from(pub_os)) {
                     if let Ok(pk) = ssh_key::PublicKey::from_openssh(text.trim()) {
-                        if let Ok(blob) = pk.to_bytes() {
-                            wanted.insert(blob);
+                        if !pk.key_data().is_certificate() {
+                            if let Ok(blob) = pk.to_bytes() {
+                                wanted.insert(blob);
+                            }
                         }
                     }
                 } else {
@@ -242,15 +246,18 @@ fn sign_with(key: &PrivateKey, data: &[u8]) -> Result<ssh_key::Signature> {
     if let ssh_key::private::KeypairData::Rsa(kp) = key.key_data() {
         use rsa::signature::{SignatureEncoding, Signer};
         let big = |m: &ssh_key::Mpint| -> Result<rsa::BoxedUint> {
-            let b = m.as_positive_bytes().context("invalid RSA key component")?;
+            let b = m.as_bytes();
+            if b.is_empty() {
+                bail!("invalid RSA key component");
+            }
             rsa::BoxedUint::from_be_slice(b, (b.len() as u32).saturating_mul(8))
                 .map_err(|e| anyhow::anyhow!("invalid RSA key component: {e}"))
         };
         let private = rsa::PrivateKey::from_components(
-            big(&kp.public.n)?,
-            big(&kp.public.e)?,
-            big(&kp.private.d)?,
-            vec![big(&kp.private.p)?, big(&kp.private.q)?],
+            big(kp.public().n())?,
+            big(kp.public().e())?,
+            big(kp.private().d())?,
+            vec![big(kp.private().p())?, big(kp.private().q())?],
         )?;
         let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(private);
         let sig = signer.try_sign(data)?;

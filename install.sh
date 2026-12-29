@@ -292,10 +292,26 @@ case $qshd in
 esac
 # A root service must only run a binary whose entire parent chain is root-owned
 # and non-writable by others (prevents LPE via QSH_BIN_DIR=$HOME/bin).
-if ([ "$(id -u)" = 0 ] || [ -n "$sudo_bin" ]) && dir_root_safe "$bin"; then
+if { [ "$(id -u)" = 0 ] || [ -n "$sudo_bin" ]; } && dir_root_safe "$bin"; then
     sys=yes
 else
     sys=no
+fi
+if [ "$plat" = macos ] && [ "$what" = server ] && [ "$root" != none ]; then
+    if [ "$sys" = no ] && [ "$service" = yes ] && [ -z "${QSH_BIN_DIR:-}" ]; then
+        # On macOS, /usr/local/bin is often user-owned (Homebrew). Put the
+        # launchd daemon binary in a root-only directory so non-root users
+        # cannot replace what launchd runs as root.
+        $root install -d -o 0 -g 0 -m755 /Library/qsh
+        $root install -o 0 -g 0 -m755 "$dist/qshd" /Library/qsh/qshd
+        if dir_root_safe /Library/qsh; then
+            qshd=/Library/qsh/qshd
+            sys=yes
+            say "Installed root service binary to $qshd"
+        fi
+    elif [ "$update" = yes ] && [ -x /Library/qsh/qshd ] && dir_root_safe /Library/qsh; then
+        $root install -o 0 -g 0 -m755 "$dist/qshd" /Library/qsh/qshd
+    fi
 fi
 # Units from before KillMode=process: a restart would end tmux and other
 # jobs started from qsh sessions, which sshd keeps.

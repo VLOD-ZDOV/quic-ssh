@@ -18,6 +18,7 @@ use crate::transport::{RecvHalf, SendHalf};
 const MAX_QUERIES: u32 = 32;
 /// Pre-auth frame caps so an unauthenticated peer cannot buffer 1 MiB per frame.
 const AUTH_KEY_MAX: usize = 32 * 1024;
+#[cfg(unix)]
 const AUTH_PASSWORD_MAX: usize = 4096;
 const AUTH_TOTP_MAX: usize = 256;
 
@@ -85,7 +86,11 @@ pub fn trusted_cas(cfg: &ServerConfig) -> Vec<KeyData> {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .filter_map(|l| match ssh_key::PublicKey::from_openssh(l) {
-                Ok(k) => Some(k.key_data().clone()),
+                Ok(k) if !k.key_data().is_certificate() => Some(k.key_data().clone()),
+                Ok(_) => {
+                    warn!("{}: certificate is not allowed as a CA key", path.display());
+                    None
+                }
                 Err(e) => {
                     warn!("{}: bad CA key: {e}", path.display());
                     None
@@ -183,8 +188,17 @@ pub async fn key_auth(send: &mut SendHalf, recv: &mut RecvHalf, checker: &Checke
                     return Ok(None);
                 }
                 let ok = match Offered::from_bytes(&key) {
-                    Ok(o) => checker.check(&o).await.is_ok(),
-                    Err(_) => false,
+                    Ok(o) => match checker.check(&o).await {
+                        Ok(_) => true,
+                        Err(e) => {
+                            tracing::debug!("{}: {:?} offered key refused: {e}", peer_label(checker.login.ip), checker.login.user);
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        tracing::debug!("{}: {:?} unparseable offered key: {e:#}", peer_label(checker.login.ip), checker.login.user);
+                        false
+                    }
                 };
                 write_msg(send, if ok { &Reply::Ok } else { &Reply::AuthKey }).await?;
             }
@@ -682,10 +696,13 @@ mod tests {
     use super::*;
 
     fn rsa_with_modulus(n: &[u8]) -> KeyData {
-        KeyData::Rsa(ssh_key::public::RsaPublicKey {
-            e: ssh_key::Mpint::from_positive_bytes(&[1, 0, 1]).unwrap(),
-            n: ssh_key::Mpint::from_positive_bytes(n).unwrap(),
-        })
+        KeyData::Rsa(
+            ssh_key::public::RsaPublicKey::new(
+                ssh_key::Mpint::from_bytes(&[1, 0, 1]).unwrap(),
+                ssh_key::Mpint::from_bytes(n).unwrap(),
+            )
+            .unwrap(),
+        )
     }
 
     #[test]

@@ -336,8 +336,11 @@ pub fn validate_trust_files(cfg: &ServerConfig) -> Result<()> {
         let text = crate::platform::trusted_text(path).with_context(|| format!("trusted_user_ca_keys {}", path.display()))?;
         for (i, line) in text.lines().map(str::trim).enumerate() {
             if !(line.is_empty() || line.starts_with('#')) {
-                ssh_key::PublicKey::from_openssh(line)
+                let k = ssh_key::PublicKey::from_openssh(line)
                     .with_context(|| format!("invalid CA key in {} line {}", path.display(), i + 1))?;
+                if k.key_data().is_certificate() {
+                    anyhow::bail!("certificate is not allowed as a CA key in {} line {}", path.display(), i + 1);
+                }
             }
         }
     }

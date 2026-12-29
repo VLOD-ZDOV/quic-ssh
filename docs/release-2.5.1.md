@@ -40,7 +40,7 @@ All users running `qsh` or `qshd` are recommended to upgrade to 2.5.1.
 - **Smaller pre-login QUIC datagram buffer (`qshd` v2.2.0 - v2.5.0):** Reduced the server QUIC datagram receive buffer from 1 MiB to 64 KiB before login.
 - **One pairing code can only pair one device (`qshd` v1.0.6 - v2.5.0):** Two clients connecting at the exact same moment with the same code can no longer both succeed before the code is removed.
 - **Clean termination of timed-out helpers (`qshd` v0.1.0 - v2.5.0):** Short-lived pairing/key helpers are now always terminated if the login times out.
-- **Locked accounts and chroot shell enforcement (`qshd` v0.2.0 - v2.5.0; chroot since v1.0.1):** With `use_pam = false` on Linux, accounts locked in `/etc/shadow` (`!`, `*`, `*LK*`) are now also blocked from logging in by key, and `chroot_directory` no longer lets accounts with restricted shells (`nologin`, `git-shell`) run `qsh cp`.
+- **Locked accounts and chroot shell enforcement (`qshd` v0.2.0 - v2.5.0; chroot since v1.0.1):** With `use_pam = false` on Linux, accounts explicitly locked in `/etc/shadow` (for example with `passwd -l`, `usermod -L`, or `*LK*`) are now also blocked from logging in by key while passwordless key-only accounts keep working, and `chroot_directory` no longer lets accounts with restricted shells (`nologin`, `git-shell`) run `qsh cp`.
 
 ## Bug fixes
 

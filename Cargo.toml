@@ -99,12 +99,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 jiff = "0.2.38"
-signature = "2"
+signature = "3"
 sha1 = "0.10"
 sha2 = "0.10"
 spake2 = "0.4"
-ssh-encoding = { version = "0.2", default-features = false, features = ["alloc"] }
-ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "encryption", "std", "p256", "p384", "p521"] }
+ssh-encoding = { version = "0.4", default-features = false, features = ["alloc"] }
+ssh-key = { version = "0.7", default-features = false, features = ["ed25519", "encryption", "std", "p256", "p384", "p521"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io-util"] }
@@ -115,7 +115,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x509-parser = "0.18"
 libc = "0.2"
-vt100 = "0.16.2"
+vt100 = "0.18"
 async-compression = { version = "0.4.50", features = ["tokio", "zstd"] }
 zstd = "0.14"
 socket2 = { version = "0.6", features = ["all"] }

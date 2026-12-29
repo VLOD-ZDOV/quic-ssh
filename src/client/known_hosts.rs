@@ -171,7 +171,10 @@ impl KnownHosts {
                 if !names.iter().any(|n| names_match(field, n)) {
                     return None;
                 }
-                ssh_key::PublicKey::from_openssh(&key).ok().map(|k| k.key_data().clone())
+                ssh_key::PublicKey::from_openssh(&key)
+                    .ok()
+                    .filter(|k| !k.key_data().is_certificate())
+                    .map(|k| k.key_data().clone())
             })
             .collect())
     }

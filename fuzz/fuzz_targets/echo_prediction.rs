@@ -11,8 +11,9 @@ fuzz_target!(|data: &[u8]| {
     let Some((&first, rest)) = data.split_first() else { return };
     let (rows, cols) = (24, 20 + (first % 100) as u16);
     let mut p = Predictor::new(if first & 1 == 0 { Mode::Always } else { Mode::Auto }, rows, cols);
-    let mut term = vt100::Parser::new(rows, cols, 0);
-    let mut server = vt100::Parser::new(rows, cols, 0);
+    let nz = |n: u16| std::num::NonZeroU16::new(n).unwrap();
+    let mut term = vt100::Parser::new(nz(rows), nz(cols), 0);
+    let mut server = vt100::Parser::new(nz(rows), nz(cols), 0);
     let mut now = Instant::now();
     // Each chunk: a tag byte (keys, output or a timeout), then up to 16 bytes.
     for chunk in rest.chunks(17) {
